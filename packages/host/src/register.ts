@@ -354,10 +354,16 @@ export function autostartCommand(): string {
   const exe = process.execPath
   const script = process.argv[1]
   const quoted = (s: string) => `"${s}"`
+  // --background is what makes logon autostart actually stick. Explorer runs
+  // this command with no console of its own, so Windows hands the console-
+  // subsystem host a fresh console window; closing that window sends
+  // CTRL_CLOSE_EVENT -> SIGHUP and the host exits. The flag tells the host to
+  // re-spawn itself windowless and to stop treating SIGHUP as a shutdown
+  // request. See relaunchDetached() in index.ts.
   if (script && path.basename(exe).toLowerCase().startsWith('node')) {
-    return `${quoted(exe)} ${quoted(path.resolve(script))}`
+    return `${quoted(exe)} ${quoted(path.resolve(script))} --background`
   }
-  return quoted(exe)
+  return `${quoted(exe)} --background`
 }
 
 export async function installAutostart(): Promise<string> {

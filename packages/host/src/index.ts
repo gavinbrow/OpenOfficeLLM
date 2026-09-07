@@ -2,6 +2,8 @@
 // Serves the React task pane over loopback HTTPS and brokers every model call.
 import { parseArgs } from 'node:util'
 import process from 'node:process'
+import path from 'node:path'
+import childProcess from 'node:child_process'
 import { startServer } from './server.js'
 import { logger, initLogger, type LogLevel } from './logging.js'
 import { acquireLock, releaseLock } from './lock.js'
@@ -34,6 +36,12 @@ export interface CliOptions {
   install: boolean
   uninstall: boolean
   noAutostart: boolean
+  /**
+   * Run as a background service: no console window, and SIGHUP is not a
+   * shutdown request. Set by the logon autostart entry — see
+   * `relaunchDetached` for why a console-subsystem binary needs it.
+   */
+  background: boolean
   /** Extension id to allow (`--pair <id>`). */
   pair?: string
   /** Extension id to revoke (`--unpair <id>`). */
@@ -57,6 +65,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
       install: { type: 'boolean', default: false },
       uninstall: { type: 'boolean', default: false },
       'no-autostart': { type: 'boolean', default: false },
+      background: { type: 'boolean', default: false },
       pair: { type: 'string' },
       unpair: { type: 'string' },
       'list-pairs': { type: 'boolean', default: false },
@@ -88,6 +97,7 @@ export function parseCliArgs(argv: string[]): CliOptions {
     install: values.install === true,
     uninstall: values.uninstall === true,
     noAutostart: values['no-autostart'] === true,
+    background: values.background === true,
     pair: values.pair,
     unpair: values.unpair,
     listPairs: values['list-pairs'] === true,
@@ -383,6 +393,62 @@ async function probeHealth(port: number): Promise<string> {
   })
 }
 
+/** Marker on the re-spawned child so it never tries to detach a second time. */
+const DETACHED_ENV = 'OPENOFFICELLM_DETACHED'
+
+/**
+ * Re-launch this process without a console and return true if the caller
+ * should stop; false to carry on in this process.
+ *
+ * host.exe is a console-subsystem binary. Explorer, which runs the HKCU Run
+ * entry at logon, has no console of its own, so Windows allocates a brand-new
+ * console *window* for the host — a black box on the desktop at every login.
+ * That window then owns the host: closing it raises CTRL_CLOSE_EVENT, libuv
+ * turns that into SIGHUP, and the shutdown handler exits. This is what "it
+ * doesn't start with Windows" actually looks like from the logs — it does
+ * start, and then dies a minute or two later when the window is dismissed.
+ *
+ * Node has no FreeConsole binding, so the console cannot be shed in place.
+ * Instead hand off: spawn ourselves again with DETACHED_PROCESS |
+ * CREATE_NO_WINDOW (Node's `detached` + `windowsHide`) and exit. The child
+ * gets no console at all, so there is no window to close and no SIGHUP to
+ * receive; the parent's window is gone within a fraction of a second.
+ *
+ * Deliberately runs before acquireLock(), so the short-lived parent never
+ * holds the lock the child needs.
+ */
+function relaunchDetached(opts: CliOptions): boolean {
+  if (process.platform !== 'win32') return false
+  if (!opts.background) return false
+  if (process.env[DETACHED_ENV] === '1') return false
+
+  // Mirror autostartCommand()'s argv reconstruction: under `node` the script
+  // path in argv[1] has to be passed along, while the packaged binary is the
+  // whole command. User arguments start at index 2 in both cases.
+  const exe = process.execPath
+  const script = process.argv[1]
+  const passthrough = process.argv.slice(2)
+  const args =
+    script && path.basename(exe).toLowerCase().startsWith('node')
+      ? [path.resolve(script), ...passthrough]
+      : passthrough
+
+  try {
+    const child = childProcess.spawn(exe, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsHide: true,
+      env: { ...process.env, [DETACHED_ENV]: '1' },
+    })
+    child.unref()
+    return true
+  } catch (e) {
+    // Better a host with an ugly console window than no host at all.
+    logger.warn({ msg: 'could not detach from console; continuing in place', error: String(e) })
+    return false
+  }
+}
+
 async function main(): Promise<void> {
   let opts: CliOptions
   try {
@@ -427,6 +493,8 @@ async function main(): Promise<void> {
     process.exit(code)
   }
 
+  if (relaunchDetached(opts)) return
+
   if (!acquireLock()) {
     logger.error({
       msg: 'Another host instance is already running. Delete host.lock if stale.',
@@ -454,7 +522,17 @@ async function main(): Promise<void> {
 
   process.on('SIGINT', () => void shutdown('SIGINT'))
   process.on('SIGTERM', () => void shutdown('SIGTERM'))
-  process.on('SIGHUP', () => void shutdown('SIGHUP'))
+  // In the foreground, SIGHUP means the terminal that owns us went away and
+  // exiting is correct. A background service has no such owner — and on
+  // Windows the only thing that can raise SIGHUP is a console window being
+  // closed, which relaunchDetached() should have made impossible. Ignore it
+  // rather than let a stray window take the service down. SIGTERM still stops
+  // it, which is what the installer and the update helper use.
+  if (opts.background) {
+    process.on('SIGHUP', () => logger.info({ msg: 'ignoring SIGHUP (background mode)' }))
+  } else {
+    process.on('SIGHUP', () => void shutdown('SIGHUP'))
+  }
 }
 
 main().catch((e) => {

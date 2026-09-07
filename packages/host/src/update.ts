@@ -274,8 +274,10 @@ if exist "%STAGING_DIR%extracted\\version.txt" copy /y "%STAGING_DIR%extracted\\
 REM Re-provision (idempotent: trust CA, write manifest, register add-in).
 "%APP_DIR%\\host.exe" --install
 
-REM Relaunch the host.
-start "" "%APP_DIR%\\host.exe"
+REM Relaunch the host. --background makes it re-spawn itself windowless and
+REM drop this console, so the update does not leave a black window behind that
+REM would kill the host when closed.
+start "" "%APP_DIR%\\host.exe" --background
 
 REM Clean up.
 rd /s /q "%STAGING_DIR%" 2>nul

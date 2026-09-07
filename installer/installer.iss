@@ -71,11 +71,17 @@ Filename: "{app}\host.exe"; Parameters: "--install"; Flags: runhidden; StatusMsg
 ; add-in. Installing and then opening Word — the obvious thing to do — hit
 ; exactly that window. acquireLock() makes a redundant instance exit cleanly,
 ; so this is safe even if one is somehow already running.
-Filename: "{app}\host.exe"; Flags: nowait runhidden; StatusMsg: "Starting OpenOfficeLLM..."
+;
+; --background: host.exe is console-subsystem, so every launch from a non-
+; console parent gets its own console window, and closing that window kills
+; the host. The flag makes it re-spawn itself windowless and ignore SIGHUP.
+Filename: "{app}\host.exe"; Parameters: "--background"; Flags: nowait runhidden; StatusMsg: "Starting OpenOfficeLLM..."
 
 [Icons]
-; Start menu shortcut — launches the host (which serves the pane and brokers calls).
-Name: "{group}\OpenOfficeLLM"; Filename: "{app}\host.exe"
+; Start menu shortcut — launches the host (which serves the pane and brokers
+; calls). --background for the same reason as above: clicking this should not
+; leave a console window on screen that takes the host down when dismissed.
+Name: "{group}\OpenOfficeLLM"; Filename: "{app}\host.exe"; Parameters: "--background"
 Name: "{group}\Uninstall OpenOfficeLLM"; Filename: "{uninstallexe}"
 
 [UninstallRun]
