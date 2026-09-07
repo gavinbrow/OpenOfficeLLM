@@ -109,6 +109,28 @@ describe('opencode import', () => {
     expect(r.linkedProviders).toContain('anthropic')
   })
 
+  it('imports a Z.ai sign-in that exists only in auth.json', () => {
+    // `opencode auth login zai` writes nothing to the config, so the id has to
+    // resolve to a base URL on its own or the provider is skipped as unknown.
+    writeConfig({})
+    writeAuth({ zai: { type: 'api', key: 'zai-key' } })
+    const r = importFromOpencode(false)
+    expect(r.errors).toEqual([])
+    expect(r.providers.find((p) => p.id === 'zai')?.baseUrl).toBe('https://api.z.ai/api/paas/v4')
+  })
+
+  it('keeps Z.ai and Zhipu AI on their own endpoints', () => {
+    writeConfig({})
+    writeAuth({ zhipuai: { type: 'api', key: 'k1' }, 'zai-coding-plan': { type: 'api', key: 'k2' } })
+    const r = importFromOpencode(false)
+    expect(r.providers.find((p) => p.id === 'zhipuai')?.baseUrl).toBe(
+      'https://open.bigmodel.cn/api/paas/v4',
+    )
+    expect(r.providers.find((p) => p.id === 'zai-coding-plan')?.baseUrl).toBe(
+      'https://api.z.ai/api/coding/paas/v4',
+    )
+  })
+
   it('skips oauth credentials with an explanation rather than silently', () => {
     writeConfig({})
     writeAuth({ 'github-copilot': { type: 'oauth', key: '' } })

@@ -46,6 +46,10 @@ const PROVIDER_ALIASES: Record<string, string> = {
   llamacpp: 'llama-cpp',
   'ollama-turbo': 'ollama-cloud',
   ollamacloud: 'ollama-cloud',
+  // "z.ai" reaches toId() as "z-ai".
+  'z-ai': 'zai',
+  zhipu: 'zhipuai',
+  bigmodel: 'zhipuai',
 }
 
 export function canonicalProviderId(id: string): string {
@@ -78,7 +82,18 @@ export const KNOWN_PROVIDERS: Record<string, KnownProvider> = {
   perplexity: { name: 'Perplexity', baseUrl: 'https://api.perplexity.ai' },
   nebius: { name: 'Nebius', baseUrl: 'https://api.studio.nebius.ai/v1' },
   moonshotai: { name: 'Moonshot', baseUrl: 'https://api.moonshot.ai/v1' },
-  zhipuai: { name: 'Z.ai', baseUrl: 'https://api.z.ai/api/paas/v4' },
+  // Z.ai and Zhipu AI are the same company behind two separate endpoints — the
+  // international one (api.z.ai) and the mainland-China one (open.bigmodel.cn)
+  // — and opencode/models.dev keeps them as four distinct provider ids. They
+  // are not aliases of each other: a key issued for one does not authenticate
+  // against the other, so each gets its own entry.
+  zai: { name: 'Z.ai', baseUrl: 'https://api.z.ai/api/paas/v4' },
+  'zai-coding-plan': { name: 'Z.ai Coding Plan', baseUrl: 'https://api.z.ai/api/coding/paas/v4' },
+  zhipuai: { name: 'Zhipu AI', baseUrl: 'https://open.bigmodel.cn/api/paas/v4' },
+  'zhipuai-coding-plan': {
+    name: 'Zhipu AI Coding Plan',
+    baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+  },
   venice: { name: 'Venice', baseUrl: 'https://api.venice.ai/api/v1' },
   ollama: { name: 'Ollama', baseUrl: 'http://127.0.0.1:11434/v1' },
 }
