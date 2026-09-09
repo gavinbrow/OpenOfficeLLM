@@ -461,6 +461,20 @@ async function main(): Promise<void> {
   const level: LogLevel = opts.verbose ? 'debug' : 'info'
   initLogger({ level, verboseBodies: opts.verbose })
 
+  // A detached background host is spawned with stdio: 'ignore', so stdout and
+  // stderr go nowhere: an unhandled error would kill it leaving nothing behind
+  // but a gap in the log file. Route both through the logger, which writes to
+  // host.log, before deciding whether to die. An uncaught exception leaves the
+  // process in an unknown state and is fatal; a stray rejection is not worth
+  // taking a background service down for, so it is recorded and survived.
+  process.on('uncaughtException', (e) => {
+    logger.error({ msg: 'uncaught exception', error: String((e as Error)?.stack ?? e) })
+    process.exit(1)
+  })
+  process.on('unhandledRejection', (e) => {
+    logger.error({ msg: 'unhandled rejection', error: String((e as Error)?.stack ?? e) })
+  })
+
   // --repair is --install: every provisioning step is idempotent, so
   // re-running it is exactly how you recover from a moved port, a cleared
   // certificate store, or a lost registry key.
@@ -536,6 +550,8 @@ async function main(): Promise<void> {
 }
 
 main().catch((e) => {
+  // console.error is invisible in background mode; the logger is not.
+  logger.error({ msg: 'fatal error during startup', error: String((e as Error)?.stack ?? e) })
   console.error('Fatal:', e)
   process.exit(1)
 })

@@ -183,6 +183,25 @@ function decryptBlob(blob: string): string {
   return decryptDpapi(blob)
 }
 
+/**
+ * Decrypted-secret cache, keyed by the exact stored ciphertext blob.
+ *
+ * Decrypting a DPAPI secret costs a *synchronous* powershell.exe spawn (see
+ * dpapiRun), which blocks the event loop for as long as PowerShell takes to
+ * start — a few hundred ms idle, but seconds on a busy machine and up to the
+ * 15s timeout. getSecret() sits on a hot path: every provider adapter reaches
+ * it through providerApiKey() on every model-list refresh, so an uncached read
+ * froze the entire host once per stored key per poll. Windows eventually
+ * noticed and killed the process as a cross-process hang (WER AppHangXProcB1).
+ *
+ * Keying on the blob rather than the provider id makes the cache
+ * self-invalidating: setSecret() writes fresh ciphertext, so the next read
+ * misses and re-decrypts, and a deleted secret simply never matches. The
+ * plaintext is no more exposed than it already is — getSecret() hands callers
+ * the same string, and they hold it for the life of the request.
+ */
+const decryptCache = new Map<string, string>()
+
 export function setSecret(providerId: string, key: string): void {
   const id = providerId.trim()
   if (!id) throw new Error('providerId required')
@@ -199,8 +218,12 @@ export function getSecret(providerId: string): string | null {
   const map = readStore()
   const blob = map[id]
   if (!blob) return null
+  const cached = decryptCache.get(blob)
+  if (cached !== undefined) return cached
   try {
-    return decryptBlob(blob)
+    const plain = decryptBlob(blob)
+    decryptCache.set(blob, plain)
+    return plain
   } catch (e) {
     logger.error({ msg: 'secret decrypt failed', providerId: id, error: String(e) })
     return null
