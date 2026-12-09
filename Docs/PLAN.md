@@ -2,8 +2,8 @@
 
 > Status: Phases 0–5 implemented and verified end to end; Phase 6 (installer)
 > and Phase 7 (release hardening) pending. See [TODO.md](TODO.md).
-> Scope: v1 — Windows desktop, Word + Excel (Chrome extension also working;
-> macOS host supported for the extension only).
+> Scope: v1 — Windows desktop, Word + Excel (PowerPoint added in 0.2.0; Chrome
+> extension also working; macOS host supported for the extension only).
 > Companion documents: [TODO.md](TODO.md) · [SPIKE-LNA.md](SPIKE-LNA.md) ·
 > [EXTENSION.md](EXTENSION.md)
 
@@ -23,7 +23,7 @@
 
 ## 1. Context
 
-Build a Claude-style AI assistant for Microsoft Office: a chat panel docked to the right of the document, a model selector, and document-aware editing — for **Word and Excel on Windows desktop**, with **first-class local model support** (Ollama, LM Studio, llama.cpp) alongside all major cloud providers, plus opencode integration. A Chrome side-panel extension shares the same UI and host.
+Build a Claude-style AI assistant for Microsoft Office: a chat panel docked to the right of the document, a model selector, and document-aware editing — for **Word, Excel and PowerPoint on Windows and macOS desktop**, with **first-class local model support** (Ollama, LM Studio, llama.cpp) alongside all major cloud providers, plus opencode integration. A Chrome side-panel extension shares the same UI and host.
 
 This plan was written at the start of the project and is retained as the
 architecture reference. The phased status lives in [TODO.md](TODO.md); some
@@ -73,7 +73,7 @@ stack (React 18 + Vite + TypeScript + Tailwind + Zustand).
 | Decision             | Choice                                                                   | Rationale                                                                                                                           |
 | -------------------- | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
 | Platform             | Windows desktop first; Mac v2                                            | Same architecture, different installer + cert store                                                                                 |
-| Office hosts         | Word + Excel                                                             | One XML manifest declares both                                                                                                      |
+| Office hosts         | Word + Excel + PowerPoint                                                | One XML manifest declares all three                                                                                                 |
 | opencode             | Import config/models/skills/MCP; optional agent backend                  | Reuses existing user setup without a hard dependency                                                                                |
 | Edit authority       | User-selectable: **Propose** / **Direct** / **Agentic**                  | User's explicit requirement                                                                                                         |
 | Codebase             | Fresh — React 18 + Vite + TS + Tailwind + Zustand                        | The author's established React stack                                                                                                |
@@ -86,7 +86,7 @@ stack (React 18 + Vite + TypeScript + Tailwind + Zustand).
 ## 5. Architecture
 
 ```
-                Word / Excel (WebView2)
+                Word / Excel / PowerPoint (WebView2)
                           │
           task pane iframe │ SourceLocation = https://127.0.0.1:7317/taskpane.html
                           ▼
@@ -128,7 +128,7 @@ OpenOfficeLLM/
 │  ├─ host/                Node service: TLS, providers, MCP, skills, secrets
 │  ├─ shared/              Protocol types shared by every package
 │  ├─ ui/                  The assistant UI — host-agnostic; shells supply a Shell
-│  ├─ addin/               Office shell: Office.js, Word/Excel adapters
+│  ├─ addin/               Office shell: Office.js, Word/Excel/PowerPoint adapters
 │  └─ extension/           Chrome shell: MV3 side panel, page adapter
 ├─ scripts/                Shared build-time scripts (icon generation)
 └─ spike/                  Phase 0 throwaway proof-of-concept (kept as regression)
@@ -271,4 +271,12 @@ interface HostAdapter {
 
 ## 8. Out of scope for v1
 
-Mac · Office on the web · iPad · Outlook · PowerPoint · AppSource / Microsoft Marketplace · multi-user or shared-server deployment · code signing.
+Mac · Office on the web · iPad · Outlook · AppSource / Microsoft Marketplace · multi-user or shared-server deployment · code signing.
+
+> **Update (0.2.0):** **PowerPoint is now supported** — Word, Excel and
+> PowerPoint share the same task pane. It was originally deferred because it
+> is the weakest of the three Office.js surfaces; [ADR-005](DECISIONS.md)
+> records how capability gating, zero-based addressing and best-effort
+> snapshot/restore are handled, and the README lists the features Office.js
+> simply does not expose (speaker notes, slide reordering, animations,
+> master/layout editing).

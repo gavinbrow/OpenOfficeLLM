@@ -4,7 +4,13 @@
 // the model has staged changes, nothing has touched the document until the user
 // presses Apply here.
 
-import type { Edit, TextFormatting } from '@openofficellm/shared'
+import type {
+  Edit,
+  SlideBackgroundFill,
+  SlideTextFormatting,
+  SlideTextTarget,
+  TextFormatting,
+} from '@openofficellm/shared'
 import { useProposalStore } from '../store/proposalStore'
 import { useChatStore } from '../store/chatStore'
 import { shell } from '../host/bridge'
@@ -20,6 +26,49 @@ function describeFormatting(formatting: TextFormatting): string {
   return Object.entries(formatting)
     .map(([k, v]) => `${k}: ${String(v)}`)
     .join(', ')
+}
+
+/** Slide formatting is flatter than Word's: plain PowerPoint properties with no
+ *  named styles or highlight colour, so there is no vocabulary to translate —
+ *  just the property names, with unset fields left out. */
+function describeSlideFormatting(formatting: SlideTextFormatting): string {
+  const entries = Object.entries(formatting).filter(([, v]) => v !== undefined)
+  if (entries.length === 0) return '(no formatting changes)'
+  return entries.map(([k, v]) => `${k}: ${String(v)}`).join(', ')
+}
+
+/** `roundedRectangle` → `rounded rectangle`, so a preview reads like prose. */
+function humanizeCamel(value: string): string {
+  return value.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase()
+}
+
+/** Slide numbers are zero-based in the protocol, exactly as the model reads and
+ *  writes them. The preview shows the number the user sees in PowerPoint's own
+ *  slide pane, which starts at 1. */
+function describeSlideTarget(target: SlideTextTarget): string {
+  switch (target.kind) {
+    case 'selection':
+      return 'the selection'
+    case 'slide':
+      return `slide ${target.slide + 1}`
+    case 'shape':
+      return `shape ${target.shape + 1} on slide ${target.slide + 1}`
+    case 'search':
+      return `“${target.search}”`
+  }
+}
+
+function describeSlideFill(fill: SlideBackgroundFill): string {
+  switch (fill.type) {
+    case 'solid':
+      return `solid ${fill.color}`
+    case 'gradient':
+      return `gradient (${fill.stops.length} stop${fill.stops.length === 1 ? '' : 's'})`
+    case 'pattern':
+      return `pattern ${fill.pattern}`
+    case 'picture':
+      return 'picture'
+  }
 }
 
 /** What the change will do, in the user's terms. A proposal the user cannot
@@ -76,6 +125,42 @@ function previewOf(edit: Edit): string {
         : ''
       return [orientation, pageSize, marginText].filter(Boolean).join(', ')
     }
+    // ── PowerPoint ──
+    case 'setShapeText':
+      return `Slide ${edit.slide + 1}, shape ${edit.shape + 1}: ${edit.text}`
+    case 'addSlide': {
+      const heading = edit.title ? `New slide “${edit.title}”` : 'New slide'
+      return edit.body ? `${heading}\n${edit.body}` : heading
+    }
+    case 'deleteSlides':
+      return `Delete slide${edit.slides.length === 1 ? '' : 's'} ${edit.slides
+        .map((s) => s + 1)
+        .join(', ')}`
+    case 'duplicateSlide':
+      return `Duplicate slide ${edit.slide + 1}`
+    case 'addTextBox':
+      return `Text box on slide ${edit.slide + 1}: ${edit.text}`
+    case 'addShape':
+      return `${humanizeCamel(edit.shapeType)} on slide ${edit.slide + 1}${
+        edit.text ? `: ${edit.text}` : ''
+      }`
+    case 'addImage':
+      return `Image on slide ${edit.slide + 1}${edit.altText ? `: ${edit.altText}` : ''}`
+    case 'addTable':
+      return `Table on slide ${edit.slide + 1}\n${edit.rows
+        .slice(0, 6)
+        .map((r) => r.join(' | '))
+        .join('\n')}`
+    case 'formatSlideText':
+      return `${describeSlideTarget(edit.target)}: ${describeSlideFormatting(edit.formatting)}`
+    case 'deleteShape':
+      return `Delete shape ${edit.shape + 1} on slide ${edit.slide + 1}`
+    case 'setSlideBackground':
+      return `Slide ${edit.slide + 1} background: ${describeSlideFill(edit.fill)}`
+    case 'setAltText':
+      return `Alt text for shape ${edit.shape + 1} on slide ${edit.slide + 1}: ${edit.altText}`
+    case 'addSlideHyperlink':
+      return `${edit.text ? `${edit.text} → ` : ''}${edit.url} (${describeSlideTarget(edit.target)})`
     default:
       return ''
   }

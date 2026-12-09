@@ -269,3 +269,23 @@ here; flag for a Windows smoke pass — they cannot be executed on this Mac.
 3. **Scope:** all 31 findings get fixed.
 4. **Immediate remediation:** declined — no `launchctl kickstart`; the badge stays until 0.2.0 is installed.
 5. **PowerPoint limitations** (no speaker notes / reorder / animations — API-imposed): documented as limitations in README + ADR.
+
+---
+
+## Implementation status
+
+_Last updated 2026-12-09._
+
+- **Wave 1 — complete.** All Part A update-pipeline items (A1–A6) and the
+  Part B test/CI fixes landed, plus the update-pipeline regression tests.
+- **Wave 2 — complete.** All Part B integrity/security and edit-safety items
+  (B1–B12, including the shared protocol and host layer for PowerPoint) and the
+  robustness/minor batches (B13–B28). The snapshot/Revert-run safety net is
+  live for Word, Excel and PowerPoint.
+- **Wave 3 — in progress.** C3–C6: the Office shell/`PowerPointAdapter` and
+  tool pack (C3), the UI layer (C4), tests (C5) and docs (C6). C1 and C2 —
+  `packages/shared` protocol and `packages/host` — are done and committed.
+- **Release.** 0.2.0 ships with `draft:false`. Because the currently installed
+  updater is the broken one, the first hop for existing installs must go
+  through `scripts/install-macos.sh` (macOS) or the Windows installer; the
+  release notes say so explicitly. See Part D, Phase 4.

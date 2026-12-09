@@ -115,7 +115,7 @@ implemented in [`packages/host/src/register.ts`](../packages/host/src/register.t
 It is session-scoped by design: Office records the developer path with
 `Providers\<hash>\UniqueId = developer` and never writes the `AppStates`
 subkey that store-installed add-ins get, so the add-in must be opened from
-**Add-ins → Developer Add-ins** once per Word/Excel session.
+**Add-ins → Developer Add-ins** once per Word/Excel/PowerPoint session.
 
 **Consequences.**
 
@@ -127,3 +127,73 @@ subkey that store-installed add-ins get, so the add-in must be opened from
   (see the deferred-to-v2+ table in [TODO.md](TODO.md)); the installer wraps
   `WEF\Developer` sideloading and re-provisions on every upgrade via the
   idempotent `--install` command. P0.19 is closed.
+
+---
+
+## ADR-005 — PowerPoint support strategy
+
+**Date:** 2026-12-09
+**Status:** Accepted. Ships in 0.2.0 as the third Office host.
+
+**Context.** PowerPoint was deferred from v1 because it is the weakest of the
+three Office.js surfaces: a shallower object model than Word's, no OOXML access,
+and several features people expect from a "deck assistant" simply absent from
+the API. The alternative was to skip it, or to fake the missing pieces with
+destructive workarounds (delete-and-reinsert for reordering, screenshots
+presented as snapshots). Deferring was a scope decision, not a judgement that
+the host could not be done well within its real limits.
+
+**Decision.** PowerPoint becomes a first-class host on the same architecture as
+Word and Excel — one `HostAdapter`, one tool pack, one `HostKind` — with the
+following rules:
+
+1. **Capability gating, not version checks.** The adapter calls
+   `isSetSupported('PowerPointApi', '<version>')` at runtime to decide which
+   tools it advertises, matching the guards Word already uses. A user on an
+   older Microsoft 365 build gets a reduced but working pane; nothing that
+   requires 1.10 (background fills, alt text, slide export) is offered as a
+   button that will throw. The host prompt describes only what the current
+   build supports.
+2. **Zero-based addressing.** Slide and shape indices are zero-based
+   everywhere — protocol, read tools and write tools — the same convention as
+   Word paragraph indices. The model reads the numbers it will write back.
+   Shape indices are z-order positions, not names, because shape names are
+   neither stable nor unique. The UI's proposal previews translate to the
+   one-based numbers a person sees in PowerPoint's slide pane; the protocol
+   does not.
+3. **Validate, then apply, in one batch.** Every batch resolves all targets
+   (slide exists, shape exists and has a text frame, table shapes use
+   `shape.table`) before queueing any mutation, then applies in a single
+   `PowerPoint.run` so one Ctrl+Z reverts the whole change. This is the same
+   lesson as the Word/Excel bug where an early `return { ok: false }` still
+   flushed mutations queued before the rejection.
+4. **Snapshot/restore fidelity is per host and stated honestly.** Word captures
+   the document body as OOXML; Excel captures the values and formulas of the
+   touched sheets; PowerPoint captures per-slide text plus shape geometry and
+   formatting, because there is no OOXML access. PowerPoint's "Revert run" is
+   a best-effort safety net, not a document-level undo. The README and the
+   host prompt say so, and PowerPoint's own undo remains the authority for the
+   last change.
+5. **API-imposed limitations are documented, never faked.** Office.js exposes
+   no speaker notes (office-js#3269), no slide-move API, no animations or
+   transitions, no master/layout editing, and no PowerPoint comments. The
+   assistant tells the user it cannot do these; no destructive
+   export/delete/reinsert dance pretends otherwise.
+6. **`duplicateSlide` is an export plus insert.** The only non-destructive way
+   to copy a slide with the current API is to export it (PowerPointApi 1.10)
+   and insert the result (1.2). The inserted copy is a real, editable slide;
+   fidelity is whatever the export preserves, and the tool description says
+   so.
+
+**Consequences.**
+
+- PowerPoint joins the same settings records (`defaultMode`, `defaultContext`),
+  the same proposal/revert machinery and the same skill host filter. New hosts
+  now cost one adapter and one tool pack, not a UI fork.
+- Older Office builds degrade gracefully but not identically; support answers
+  must name the PowerPointApi requirement when a tool is missing.
+- Revert fidelity is genuinely lower on this host, and that is a permanent
+  property of Office.js rather than a bug to schedule.
+- The XML manifest declares a third host (`<Host Name="Presentation"/>`) and
+  macOS provisioning copies it to a third `wef` folder; Windows registration
+  was already host-agnostic.

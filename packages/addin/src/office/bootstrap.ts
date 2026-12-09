@@ -129,6 +129,7 @@ export async function bootstrap(): Promise<OfficeBootstrapResult> {
       const hostKey = String(info.host ?? '').toLowerCase()
       if (hostKey === 'word' || hostKey === 'document') _host = 'word'
       else if (hostKey === 'excel' || hostKey === 'workbook') _host = 'excel'
+      else if (hostKey === 'powerpoint' || hostKey === 'presentation') _host = 'powerpoint'
       else _host = 'none'
 
       _documentKey = deriveDocumentKey()

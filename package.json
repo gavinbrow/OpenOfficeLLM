@@ -3,7 +3,7 @@
   "private": true,
   "version": "0.1.5",
   "type": "module",
-  "description": "Claude-style AI assistant for Microsoft Word and Excel on Windows desktop and for Chrome, with first-class local model support.",
+  "description": "Claude-style AI assistant for Microsoft Word, Excel and PowerPoint on Windows desktop and for Chrome, with first-class local model support.",
   "workspaces": [
     "packages/*"
   ],

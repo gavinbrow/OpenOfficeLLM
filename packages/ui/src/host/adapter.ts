@@ -2,8 +2,9 @@
 //
 // Everything that touches a concrete document API lives behind this interface,
 // so the chat loop, the tool dispatcher, and the edit-mode machinery are all
-// host-agnostic. The Word, Excel and browser-page implementations are the only
-// files that know the difference between a paragraph, a cell and a DOM node.
+// host-agnostic. The Word, Excel, PowerPoint and browser-page implementations
+// are the only files that know the difference between a paragraph, a cell, a
+// slide and a DOM node.
 
 import type {
   ContextScope,
@@ -16,8 +17,9 @@ import type {
 
 export interface SnapshotPayload extends Snapshot {
   /** Host-specific restore data. Word: OOXML. Excel: values + formulas per
-   *  touched sheet. Never leaves the pane — the host service only ever sees the
-   *  id and the size. */
+   *  touched sheet. PowerPoint: slide text + shape geometry, best-effort (no
+   *  OOXML access). Never leaves the pane — the host service only ever sees
+   *  the id and the size. */
   data: unknown
 }
 
@@ -68,6 +70,7 @@ export interface SearchHit {
 export const SCOPES_FOR_HOST: Record<HostKind, ContextScope[]> = {
   word: ['none', 'selection', 'paragraph', 'document'],
   excel: ['none', 'range', 'sheet'],
+  powerpoint: ['none', 'selection', 'slide', 'presentation'],
   browser: ['none', 'selection', 'page'],
 }
 

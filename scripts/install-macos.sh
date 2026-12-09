@@ -118,9 +118,9 @@ cat <<'EOF'
 Installed. macOS will ask for Touch ID or your password once, to trust the
 local certificate authority -- that is the CA prompt, not a security warning.
 
-Then, in Word or Excel:
+Then, in Word, Excel or PowerPoint:
   Insert tab -> Add-ins (or My Add-ins) -> MY ADD-INS -> OpenOfficeLLM
 
-Restart Word/Excel first if either was already open; macOS only re-reads the
-sideload folder at launch.
+Restart Word/Excel/PowerPoint first if any was already open; macOS only re-reads
+the sideload folder at launch.
 EOF

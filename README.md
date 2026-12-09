@@ -1,8 +1,8 @@
 # OpenOfficeLLM
 
-A Claude-style AI assistant for Microsoft **Word** and **Excel** on Windows and macOS desktop, and for **Chrome**, with first-class local model support (Ollama, LM Studio, llama.cpp) alongside every major cloud provider, plus opencode integration.
+A Claude-style AI assistant for Microsoft **Word**, **Excel** and **PowerPoint** on Windows and macOS desktop, and for **Chrome**, with first-class local model support (Ollama, LM Studio, llama.cpp) alongside every major cloud provider, plus opencode integration.
 
-One assistant, three surfaces: the Office task pane edits your document, the Chrome side panel reads the page you are on. Both run the same chat UI against the same local host service, the same providers, and the same keys.
+One assistant, one UI: the Office task pane edits your document, workbook or deck, and the Chrome side panel reads the page you are on. Both run the same chat UI against the same local host service, the same providers, and the same keys.
 
 > **Status:** pre-v1 / in development. See [`Docs/PLAN.md`](Docs/PLAN.md) and [`Docs/TODO.md`](Docs/TODO.md) for the roadmap.
 
@@ -21,7 +21,7 @@ This is the load-bearing assumption of the entire project. It is verified by the
 ## Architecture
 
 ```
-            Word / Excel (WebView2)
+            Word / Excel / PowerPoint (WebView2)
                       │
              task pane │ SourceLocation = https://127.0.0.1:7317/index.html
                       ▼
@@ -57,7 +57,7 @@ OpenOfficeLLM/
 │  ├─ shared/              Protocol types shared by every package
 │  ├─ ui/                  The assistant itself — chat, settings, stores.
 │  │                       Host-agnostic; shells supply a Shell (host/bridge.ts)
-│  ├─ addin/               Office shell: Office.js, Word/Excel adapters
+│  ├─ addin/               Office shell: Office.js, Word/Excel/PowerPoint adapters
 │  └─ extension/           Chrome shell: MV3 side panel, page adapter
 ├─ scripts/                Build-time scripts (icon generation, SEA, installer)
 └─ spike/                  Phase 0 throwaway proof-of-concept (kept as a
@@ -97,21 +97,22 @@ Node, no admin rights, no terminal. The installer:
 > installer is unsigned. Click **More info → Run anyway**. Future versions
 > will be Authenticode-signed.
 
-Then in **Word or Excel** — the steps are identical in both:
+Then in **Word, Excel or PowerPoint** — the steps are identical in all three:
 
 1. **Home** tab → **Add-ins**
 2. Under **Developer Add-ins**, click **OpenOfficeLLM**
 3. The **OpenOfficeLLM** ribbon group and its **AI Assistant** button appear on
    the Home tab, and the pane opens
 
-> **You have to do this once per Word/Excel session,** and until you do, there
-> is nothing on the ribbon to find. A manifest registered under `WEF\Developer`
-> is scoped to the developer path — Office records it with `UniqueId: developer`
-> and never writes the `AppStates` entry that store-installed add-ins get, which
-> is the record that survives a restart. So the ribbon group is gone again next
-> time you launch, and the add-in has to be opened from the Add-ins menu again.
-> This is a property of sideloading, not a bug in the add-in — see
-> [`Docs/SPIKE-LNA.md`](Docs/SPIKE-LNA.md) for the evidence.
+> **You have to do this once per Word/Excel/PowerPoint session,** and until you
+> do, there is nothing on the ribbon to find. A manifest registered under
+> `WEF\Developer` is scoped to the developer path — Office records it with
+> `UniqueId: developer` and never writes the `AppStates` entry that
+> store-installed add-ins get, which is the record that survives a restart. So
+> the ribbon group is gone again next time you launch, and the add-in has to be
+> opened from the Add-ins menu again. This is a property of sideloading, not a
+> bug in the add-in — see [`Docs/SPIKE-LNA.md`](Docs/SPIKE-LNA.md) for the
+> evidence.
 
 ### For end users — macOS
 
@@ -157,14 +158,14 @@ idempotent, so it also serves as the upgrade path:
 1. macOS asks for Touch ID or your password to trust the local certificate
    authority. This is expected: you are authorising a CA for your account. The
    CA is stored in the login keychain, scoped to SSL.
-2. The add-in manifest is copied to the Word and Excel sideload folders
-   (`~/Library/Containers/com.microsoft.{Word,Excel}/Data/Documents/wef/`).
+2. The add-in manifest is copied to the Word, Excel and PowerPoint sideload
+   folders (`~/Library/Containers/com.microsoft.{Word,Excel,Powerpoint}/Data/Documents/wef/`).
 3. A launchd LaunchAgent keeps the host running and restarts it at logon.
 
-Then in **Word or Excel** — the steps are identical in both:
+Then in **Word, Excel or PowerPoint** — the steps are identical in all three:
 
-1. Restart Word or Excel if it was open (macOS re-reads the sideload folder at
-   launch).
+1. Restart Word, Excel or PowerPoint if it was open (macOS re-reads the
+   sideload folder at launch).
 2. **Insert** tab → **Add-ins** (or **My Add-ins**).
 3. Under **MY ADD-INS**, click **OpenOfficeLLM**.
 
@@ -175,8 +176,8 @@ the CA as needed. Config, secrets, and chat history live at
 
 ### For developers
 
-Requirements: Node 22, npm 11, Windows 11 or macOS 12+ (with Word or Excel
-from Microsoft 365). On Windows the runtime is WebView2; on macOS, WKWebView.
+Requirements: Node 22, npm 11, Windows 11 or macOS 12+ (with Word, Excel or
+PowerPoint from Microsoft 365). On Windows the runtime is WebView2; on macOS, WKWebView.
 The Windows-specific notes are marked; `npm run setup` works on both platforms.
 
 ```bash
@@ -198,27 +199,28 @@ rights at any point. On Windows it:
 
 On macOS the same four steps use their native mechanisms: the CA goes into the
 login keychain (a Touch ID / password prompt, likewise expected and
-unsuppressable), the manifest is copied to the Word and Excel `wef` sideload
-folders, and autostart is a LaunchAgent under `~/Library/LaunchAgents`.
+unsuppressable), the manifest is copied to the Word, Excel and PowerPoint `wef`
+sideload folders, and autostart is a LaunchAgent under `~/Library/LaunchAgents`.
 
-Then start the service and open Word:
+Then start the service and open Word, Excel or PowerPoint:
 
 ```bash
 npm start
 ```
 
-Then, in **Word or Excel** — on Windows the steps are identical in both:
+Then, in **Word, Excel or PowerPoint** — on Windows the steps are identical
+in all three:
 
 1. **Home** tab → **Add-ins**
 2. Under **Developer Add-ins**, click **OpenOfficeLLM**
 3. The **OpenOfficeLLM** ribbon group and its **AI Assistant** button appear on
    the Home tab, and the pane opens
 
-On macOS: restart Word or Excel (if open), then **Insert** tab → **Add-ins**,
-and click **OpenOfficeLLM** under **MY ADD-INS**.
+On macOS: restart Word, Excel or PowerPoint (if open), then **Insert** tab →
+**Add-ins**, and click **OpenOfficeLLM** under **MY ADD-INS**.
 
-> **Windows — you have to do this once per Word/Excel session,** and until you
-> do, there is nothing on the ribbon to find. A manifest registered under
+> **Windows — you have to do this once per Word/Excel/PowerPoint session,**
+> and until you do, there is nothing on the ribbon to find. A manifest registered under
 > `WEF\Developer` is scoped to the developer path — Office records it with
 > `UniqueId: developer` and never writes the `AppStates` entry that
 > store-installed add-ins get, which is the record that survives a restart. So
@@ -247,6 +249,38 @@ the CA by thumbprint, leaving your config and secrets in place:
 ```bash
 npm run uninstall
 ```
+
+## PowerPoint
+
+PowerPoint is a full host, not a read-only viewer. In a deck the pane can read
+the selection, the current slide or the whole presentation (including tables and
+an outline of slide titles), search the deck, and write: replace or set shape
+text, add / delete / duplicate slides, add text boxes, shapes, images, tables
+and hyperlinks, format text and paragraphs, change a slide background, set alt
+text, move, resize or delete shapes, and change the slide size. Propose, Direct
+and Agentic modes work exactly as they do in Word and Excel, with the same
+"Revert run" safety net.
+
+Capabilities are gated at runtime with `isSetSupported('PowerPointApi', …)`, so
+an older Office build gets a smaller but working tool set instead of buttons
+that fail.
+
+### What PowerPoint's API cannot do
+
+These are missing from Office.js itself, so they are documented rather than
+faked. The assistant will tell you it cannot do them:
+
+- **Speaker notes** — no API at all (open request
+  [office-js#3269](https://github.com/OfficeDev/office-js/issues/3269)).
+- **Slide reordering** — there is no move API. Export/delete/reinsert would be
+  destructive, so it is deliberately not offered.
+- **Animations and transitions**, and **master/layout editing** — no public API.
+- **Comments** in PowerPoint.
+
+Snapshots are also weaker than in the other hosts: PowerPoint exposes no OOXML
+access, so "Revert run" restores slide text and shape geometry/formatting on a
+best-effort basis. It is a safety net, not a document-level undo — PowerPoint's
+own Ctrl+Z remains the authority for the very last change.
 
 ## The Chrome extension
 

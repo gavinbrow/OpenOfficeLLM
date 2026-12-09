@@ -16,6 +16,11 @@ import type {
   DetectedHost,
   DocumentAnchor,
   Edit,
+  ShapeGeometry,
+  SlideBackgroundFill,
+  SlideGradientStop,
+  SlideTextFormatting,
+  SlideTextTarget,
   TextAlignment,
   TextTarget,
   ToolDefinition,
@@ -27,6 +32,16 @@ import {
   resolveAlignment,
   hasAnyFormatting,
 } from './wordFormat'
+import {
+  GEOMETRIC_SHAPE_NAMES,
+  SLIDE_FORMATTING_KEYS,
+  hasAnySlideFormatting,
+  normalizeSlideFormatting,
+  resolveColor,
+  resolveGeometricShape,
+  resolveSlideLayout,
+} from './powerpointFormat'
+import { POWERPOINT_TOOL_REQUIREMENTS, supportsPowerPointApi } from './powerpoint'
 
 /** The dispatcher's context, defined by the UI package so the same shape
  *  serves every shell. Aliased here because the tool bodies below refer to it
@@ -451,6 +466,341 @@ const WRITE_TOOLS_EXCEL: ToolDefinition[] = [
   },
 ]
 
+// ─── PowerPoint ──────────────────────────────────────────────────────────
+
+/** Where a slide text operation points. The shared targeting vocabulary, in
+ *  PowerPoint's terms: a slide, a shape on it, a phrase anywhere in the deck, or
+ *  whatever is selected. */
+const SLIDE_TARGET_PARAMS: Record<string, unknown> = {
+  slide: {
+    type: 'number',
+    description: 'Zero-based slide number. Get it from read_slide or read_presentation.',
+  },
+  shape: {
+    type: 'number',
+    description: 'Zero-based shape number on that slide, as printed by the read tools.',
+  },
+  find: {
+    type: 'string',
+    description:
+      'Act on every occurrence of this text anywhere in the deck instead of a whole shape.',
+  },
+  matchCase: { type: 'boolean', description: 'With find: match case. Default false.' },
+  wholeWord: { type: 'boolean', description: 'With find: whole words only. Default false.' },
+  firstOnly: { type: 'boolean', description: 'With find: only the first occurrence.' },
+}
+
+/** Slide text properties PowerPoint can actually set. */
+const SLIDE_FORMAT_PARAMS: Record<string, unknown> = {
+  bold: { type: 'boolean' },
+  italic: { type: 'boolean' },
+  underline: { type: 'boolean', description: 'PowerPoint has a single underline style.' },
+  strikeThrough: { type: 'boolean' },
+  superscript: { type: 'boolean' },
+  subscript: { type: 'boolean' },
+  allCaps: { type: 'boolean' },
+  color: { type: 'string', description: 'Text colour as #RRGGBB, e.g. #C00000.' },
+  size: { type: 'number', description: 'Font size in points.' },
+  fontName: { type: 'string', description: 'Font family, e.g. "Calibri".' },
+  alignment: { type: 'string', enum: ['left', 'center', 'right', 'justify'] },
+  bullet: { type: 'boolean', description: 'true adds bullets, false removes them.' },
+  level: { type: 'number', description: 'Outline indent level, 0–8.' },
+}
+
+const GEOMETRY_PARAMS: Record<string, unknown> = {
+  left: { type: 'number', description: 'Inches from the left edge of the slide.' },
+  top: { type: 'number', description: 'Inches from the top edge of the slide.' },
+  width: { type: 'number', description: 'Width in inches.' },
+  height: { type: 'number', description: 'Height in inches.' },
+}
+
+const READ_TOOLS_POWERPOINT: ToolDefinition[] = [
+  {
+    name: 'read_selection',
+    description:
+      'Read the text the user currently has selected in PowerPoint. If nothing is selected, reads the slide the user is on.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'read_slide',
+    description:
+      "Read the current slide: its title, every shape's text, and any tables. Shape numbers are zero-based and are what the edit tools expect back.",
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'read_presentation',
+    description:
+      'Read the whole deck, slide by slide, numbered from 0, plus the slide-title outline. Long decks are truncated — read individual slides or search for the rest.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'search_document',
+    description:
+      'Find text anywhere in the deck. Returns locations such as "slide 3, shape 2", and table cells as "slide 3, shape 2 (cell 1,2)".',
+    parameters: {
+      type: 'object',
+      properties: {
+        query: { type: 'string', description: 'Text to search for (case-insensitive).' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'read_formatting',
+    description:
+      "Report the font, colour, size, alignment, bullet and indent level currently applied. Target the selection, a slide, or one shape. Use it to match the deck's existing look or to check an edit landed.",
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        shape: SLIDE_TARGET_PARAMS.shape,
+        find: {
+          type: 'string',
+          description: 'Report the first text frame containing this phrase.',
+        },
+      },
+      required: [],
+    },
+  },
+]
+
+const WRITE_TOOLS_POWERPOINT: ToolDefinition[] = [
+  {
+    name: 'set_shape_text',
+    description:
+      'Replace all the text in one shape (a text box or placeholder). Get slide and shape numbers from read_slide first — never guess them.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        shape: SLIDE_TARGET_PARAMS.shape,
+        text: { type: 'string', description: 'The replacement text.' },
+      },
+      required: ['slide', 'shape', 'text'],
+    },
+  },
+  {
+    name: 'add_slide',
+    description:
+      'Append a new slide at the end of the deck, optionally using a named built-in layout and filling its title and body placeholders. There is no API to insert a slide in the middle or reorder slides.',
+    parameters: {
+      type: 'object',
+      properties: {
+        layout: {
+          type: 'string',
+          enum: [
+            'titleSlide',
+            'titleAndContent',
+            'sectionHeader',
+            'twoContent',
+            'comparison',
+            'titleOnly',
+            'blank',
+            'contentWithCaption',
+            'pictureWithCaption',
+          ],
+          description: 'Built-in layout name. Defaults to the deck default.',
+        },
+        title: { type: 'string', description: 'Text for the title placeholder.' },
+        body: { type: 'string', description: 'Text for the body/content placeholder.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'delete_slides',
+    description:
+      'Delete one or more slides. Slide numbers after a deletion shift, so re-read before further numbered edits.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: { type: 'number', description: 'A single zero-based slide number.' },
+        slides: {
+          type: 'array',
+          items: { type: 'number' },
+          description: 'Several slide numbers, e.g. [2, 5].',
+        },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'duplicate_slide',
+    description:
+      'Duplicate a slide and place the copy directly after it, keeping its formatting. Slides after it shift down one.',
+    parameters: {
+      type: 'object',
+      properties: { slide: SLIDE_TARGET_PARAMS.slide },
+      required: ['slide'],
+    },
+  },
+  {
+    name: 'add_text_box',
+    description: 'Add a text box to a slide at an optional position and size in inches.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        text: { type: 'string', description: 'The text content.' },
+        ...GEOMETRY_PARAMS,
+      },
+      required: ['slide', 'text'],
+    },
+  },
+  {
+    name: 'add_shape',
+    description:
+      'Add a geometric shape or line to a slide, optionally with text, a fill colour, and a line colour and weight.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        shapeType: {
+          type: 'string',
+          enum: [...GEOMETRIC_SHAPE_NAMES],
+          description: 'Which shape to draw.',
+        },
+        text: { type: 'string', description: 'Text to put inside the shape.' },
+        fillColor: { type: 'string', description: 'Fill as #RRGGBB.' },
+        lineColor: { type: 'string', description: 'Outline as #RRGGBB.' },
+        lineWidth: { type: 'number', description: 'Outline weight in points.' },
+        ...GEOMETRY_PARAMS,
+      },
+      required: ['slide', 'shapeType'],
+    },
+  },
+  {
+    name: 'add_image',
+    description:
+      'Add a picture to a slide from base64 image data. Office.js has no native add-picture API, so this creates a picture-filled rectangle; cropping and compression are not available.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        data: { type: 'string', description: 'Base64 image bytes, without a data: prefix.' },
+        mimeType: { type: 'string', description: 'Image MIME type. Defaults to image/png.' },
+        altText: { type: 'string', description: 'Accessibility description for the picture.' },
+        ...GEOMETRY_PARAMS,
+      },
+      required: ['slide', 'data'],
+    },
+  },
+  {
+    name: 'add_table',
+    description:
+      'Add a table to a slide. Pass rows as an array of arrays of cell text; the first row is highlighted as a header unless headerRow is false.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        rows: {
+          type: 'array',
+          description: 'Rows of cell text, e.g. [["Region","Revenue"],["North","1200"]].',
+          items: { type: 'array', items: { type: 'string' } },
+        },
+        headerRow: { type: 'boolean', description: 'Highlight the first row. Default true.' },
+        ...GEOMETRY_PARAMS,
+      },
+      required: ['slide', 'rows'],
+    },
+  },
+  {
+    name: 'format_slide_text',
+    description:
+      'Change how slide text looks: font, size, colour, bold/italic/underline, capitals, alignment, bullets and indent level. Target the selection (default), a whole slide, one shape, or every occurrence of a phrase. Only the properties you name change. PowerPoint has no paragraph spacing or indent API, so those are refused rather than ignored.',
+    parameters: {
+      type: 'object',
+      properties: { ...SLIDE_TARGET_PARAMS, ...SLIDE_FORMAT_PARAMS },
+      required: [],
+    },
+  },
+  {
+    name: 'delete_shape',
+    description: 'Delete one shape from a slide.',
+    parameters: {
+      type: 'object',
+      properties: { slide: SLIDE_TARGET_PARAMS.slide, shape: SLIDE_TARGET_PARAMS.shape },
+      required: ['slide', 'shape'],
+    },
+  },
+  {
+    name: 'set_slide_background',
+    description:
+      'Set a slide background: solid colour, gradient, pattern, or a picture from base64 data. Office.js can choose a gradient type but cannot set its stops or angle.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        type: { type: 'string', enum: ['solid', 'gradient', 'pattern', 'picture'] },
+        color: { type: 'string', description: 'Solid fill colour as #RRGGBB.' },
+        stops: {
+          type: 'array',
+          description: 'Gradient stops (validated, but the API cannot apply their colours).',
+          items: {
+            type: 'object',
+            properties: {
+              color: { type: 'string' },
+              position: { type: 'number', description: '0–100.' },
+            },
+            required: ['color', 'position'],
+          },
+        },
+        angle: { type: 'number', description: 'Gradient angle in degrees.' },
+        pattern: { type: 'string', description: 'Pattern name, e.g. percent50 or diagonalBrick.' },
+        foregroundColor: { type: 'string', description: 'Pattern foreground as #RRGGBB.' },
+        backgroundColor: { type: 'string', description: 'Pattern background as #RRGGBB.' },
+        image: { type: 'string', description: 'Base64 image data for a picture background.' },
+        imageMimeType: { type: 'string', description: 'MIME type of the background image.' },
+      },
+      required: ['slide', 'type'],
+    },
+  },
+  {
+    name: 'set_alt_text',
+    description:
+      'Set the accessibility description (and optionally a title) on a shape or picture.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        shape: SLIDE_TARGET_PARAMS.shape,
+        altText: { type: 'string', description: 'The description screen readers announce.' },
+        title: { type: 'string', description: 'Optional short alt-text title.' },
+      },
+      required: ['slide', 'shape', 'altText'],
+    },
+  },
+  {
+    name: 'add_slide_hyperlink',
+    description:
+      'Turn slide text into a link. Target the selection, a slide, a shape, or every occurrence of a phrase. Table text cannot be linked through Office.js.',
+    parameters: {
+      type: 'object',
+      properties: {
+        url: { type: 'string', description: 'http(s):// or mailto: address.' },
+        text: { type: 'string', description: 'Optional replacement label for the link.' },
+        ...SLIDE_TARGET_PARAMS,
+      },
+      required: ['url'],
+    },
+  },
+  {
+    name: 'replace_all',
+    description:
+      'Find and replace text throughout the deck, including table cells. Reports how many occurrences changed. Run-level formatting inside a multi-run paragraph collapses to the first run.',
+    parameters: {
+      type: 'object',
+      properties: {
+        find: { type: 'string', description: 'Text to find.' },
+        replace: { type: 'string', description: 'Replacement text. Use "" to delete.' },
+        matchCase: { type: 'boolean' },
+        wholeWord: { type: 'boolean' },
+      },
+      required: ['find', 'replace'],
+    },
+  },
+]
+
 /**
  * The tool catalog for a host.
  *
@@ -459,11 +809,21 @@ const WRITE_TOOLS_EXCEL: ToolDefinition[] = [
  * it cannot read is strictly worse than one that can do neither.
  */
 export function toolCatalog(host: DetectedHost, allowWrites: boolean): ToolDefinition[] {
-  // 'browser' cannot reach this shell — the Office pane only ever detects Word
-  // or Excel — but the Shell contract is shared, so the signature admits it and
-  // the answer is the same as for 'none': no tools rather than Word's tools
-  // pointed at something that is not a Word document.
-  if (host !== 'word' && host !== 'excel') return []
+  // 'browser' cannot reach this shell — the Office pane only ever detects Word,
+  // Excel or PowerPoint — but the Shell contract is shared, so the signature
+  // admits it and the answer is the same as for 'none': no tools rather than
+  // Word's tools pointed at something that is not a Word document.
+  if (host !== 'word' && host !== 'excel' && host !== 'powerpoint') return []
+  if (host === 'powerpoint') {
+    // Old Office builds get a reduced pack rather than tools that fail when
+    // called. The requirement for each tool lives beside the adapter that
+    // enforces it, so the catalog and the guards cannot drift apart.
+    const write = WRITE_TOOLS_POWERPOINT.filter((tool) => {
+      const needs = POWERPOINT_TOOL_REQUIREMENTS[tool.name]
+      return !needs || supportsPowerPointApi(needs)
+    })
+    return allowWrites ? [...READ_TOOLS_POWERPOINT, ...write] : [...READ_TOOLS_POWERPOINT]
+  }
   const read = host === 'word' ? READ_TOOLS_WORD : READ_TOOLS_EXCEL
   const write = host === 'word' ? WRITE_TOOLS_WORD : WRITE_TOOLS_EXCEL
   return allowWrites ? [...read, ...write] : [...read]
@@ -472,6 +832,7 @@ export function toolCatalog(host: DetectedHost, allowWrites: boolean): ToolDefin
 const WRITE_TOOL_NAMES = new Set([
   ...WRITE_TOOLS_WORD.map((t) => t.name),
   ...WRITE_TOOLS_EXCEL.map((t) => t.name),
+  ...WRITE_TOOLS_POWERPOINT.map((t) => t.name),
   // No longer advertised, but still dispatched — see `format_paragraph` below.
   'format_paragraph',
 ])
@@ -674,6 +1035,123 @@ function normalizeTableRows(raw: unknown): string[][] | null {
   return rows.length > 0 ? rows : null
 }
 
+// ─── PowerPoint argument parsing ─────────────────────────────────────────
+
+function slideNumberArg(
+  args: Record<string, unknown>,
+  key = 'slide',
+): { value: number } | { error: string } {
+  if (!given(args[key])) {
+    return { error: `A zero-based "${key}" number is required.` }
+  }
+  const n = typeof args[key] === 'number' ? (args[key] as number) : Number(args[key])
+  if (!Number.isInteger(n) || n < 0) {
+    return { error: `"${key}" must be a whole number, zero or greater.` }
+  }
+  return { value: n }
+}
+
+function shapeNumberArg(args: Record<string, unknown>): { value: number } | { error: string } {
+  return slideNumberArg(args, 'shape')
+}
+
+/** Work out what a slide text operation applies to. A phrase beats a shape
+ *  number, which beats a slide number, which falls back to the selection — the
+ *  same precedence as the Word targeting vocabulary, for the same reasons. */
+function parseSlideTarget(args: Record<string, unknown>): SlideTextTarget | { error: string } {
+  const find = args.find ?? args.query ?? args.search
+  if (typeof find === 'string' && find.trim()) {
+    return {
+      kind: 'search',
+      search: find,
+      matchCase: args.matchCase === true,
+      wholeWord: args.wholeWord === true,
+      firstOnly: args.firstOnly === true,
+    }
+  }
+  if (given(args.slide) && given(args.shape)) {
+    const slide = slideNumberArg(args)
+    if ('error' in slide) return slide
+    const shape = shapeNumberArg(args)
+    if ('error' in shape) return shape
+    return { kind: 'shape', slide: slide.value, shape: shape.value }
+  }
+  if (given(args.slide)) {
+    const slide = slideNumberArg(args)
+    if ('error' in slide) return slide
+    return { kind: 'slide', slide: slide.value }
+  }
+  if (given(args.shape)) {
+    return { error: 'A shape number needs its slide: pass "slide" as well as "shape".' }
+  }
+  return { kind: 'selection' }
+}
+
+function describeSlideTarget(target: SlideTextTarget): string {
+  switch (target.kind) {
+    case 'slide':
+      return `slide ${target.slide}`
+    case 'shape':
+      return `shape ${target.shape} on slide ${target.slide}`
+    case 'search':
+      return `${target.firstOnly ? 'the first' : 'every'} "${target.search}"`
+    default:
+      return 'the selection'
+  }
+}
+
+function geometryArgs(
+  args: Record<string, unknown>,
+): ShapeGeometry | undefined | { error: string } {
+  const geometry: ShapeGeometry = {}
+  let any = false
+  for (const key of ['left', 'top', 'width', 'height'] as const) {
+    if (!given(args[key])) continue
+    const n = typeof args[key] === 'number' ? (args[key] as number) : Number(args[key])
+    if (!Number.isFinite(n) || n < 0) {
+      return { error: `"${key}" must be a number of inches, zero or greater.` }
+    }
+    geometry[key] = n
+    any = true
+  }
+  return any ? geometry : undefined
+}
+
+/** Turn a format_slide_text argument bag into formatting plus the list of things
+ *  the caller should be told were not applied. */
+function slideFormattingArgs(args: Record<string, unknown>): {
+  formatting: SlideTextFormatting
+  problems: string[]
+} {
+  const raw: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(args)) {
+    if (!SLIDE_TARGET_KEYS.has(key)) raw[key] = value
+  }
+  const { formatting, unsupported, unknown, invalid } = normalizeSlideFormatting(raw)
+  const problems = [...invalid, ...unsupported]
+  if (unknown.length > 0) {
+    problems.push(
+      `${unknown.join(', ')} — not a formatting property. Supported: ${SLIDE_FORMATTING_KEYS.join(', ')}`,
+    )
+  }
+  return { formatting, problems }
+}
+
+/** Arguments that describe *where* rather than *how*, so they are never handed
+ *  to the formatter. */
+const SLIDE_TARGET_KEYS = new Set([
+  'slide',
+  'shape',
+  'find',
+  'query',
+  'search',
+  'matchCase',
+  'wholeWord',
+  'firstOnly',
+  'target',
+  'scope',
+])
+
 function parseArgs(raw: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(raw || '{}')
@@ -716,7 +1194,7 @@ export async function executeDocumentTool(
         return {
           content: c.text
             ? `(${c.scope})\n${c.text}`
-            : 'The document is empty and nothing is selected.',
+            : 'There is nothing to read in the current context.',
           isError: false,
         }
       }
@@ -738,6 +1216,24 @@ export async function executeDocumentTool(
         const c = await adapter.getContext('sheet')
         const outline = c.outline ? `${c.outline}\n\n` : ''
         return { content: `${outline}${c.text || 'The sheet is empty.'}`, isError: false }
+      }
+
+      // ── PowerPoint reads ──
+      case 'read_slide': {
+        const c = await adapter.getContext('slide')
+        const outline = c.outline ? `Deck outline:\n${c.outline}\n\n` : ''
+        return {
+          content: c.text ? `${outline}${c.text}` : 'The slide is empty.',
+          isError: false,
+        }
+      }
+      case 'read_presentation': {
+        const c = await adapter.getContext('presentation')
+        const outline = c.outline ? `Outline:\n${c.outline}\n\n` : ''
+        return {
+          content: c.text ? `${outline}${c.text}` : 'The presentation is empty.',
+          isError: false,
+        }
       }
 
       // ── Shared ──
@@ -1053,9 +1549,360 @@ export async function executeDocumentTool(
         if (!adapter.readFormatting) {
           return { content: 'Formatting cannot be read in this application.', isError: true }
         }
+        if (adapter.host === 'powerpoint') {
+          // The host-neutral report takes a TextTarget; PowerPoint's addressing
+          // rides in `paragraphs` as [slide] or [slide, shape], which is the
+          // convention its adapter documents.
+          const find = args.find ?? args.query ?? args.search
+          let target: TextTarget
+          if (typeof find === 'string' && find.trim()) {
+            target = { kind: 'search', search: find }
+          } else if (given(args.slide)) {
+            const slide = slideNumberArg(args)
+            if ('error' in slide) return { content: slide.error, isError: true }
+            if (given(args.shape)) {
+              const shape = shapeNumberArg(args)
+              if ('error' in shape) return { content: shape.error, isError: true }
+              target = { kind: 'paragraphs', paragraphs: [slide.value, shape.value] }
+            } else {
+              target = { kind: 'paragraphs', paragraphs: [slide.value] }
+            }
+          } else if (given(args.shape)) {
+            return {
+              content: 'A shape number needs its slide: pass "slide" as well as "shape".',
+              isError: true,
+            }
+          } else {
+            target = { kind: 'selection' }
+          }
+          return { content: await adapter.readFormatting(target), isError: false }
+        }
         const target = parseTarget(args)
         if ('error' in target) return { content: target.error, isError: true }
         return { content: await adapter.readFormatting(target), isError: false }
+      }
+
+      // ── PowerPoint writes ──
+      case 'set_shape_text': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const shape = shapeNumberArg(args)
+        if ('error' in shape) return { content: shape.error, isError: true }
+        const text = typeof args.text === 'string' ? args.text : null
+        if (text === null) return { content: 'set_shape_text requires "text".', isError: true }
+        return stageOrApply(
+          ctx,
+          { kind: 'setShapeText', slide: slide.value, shape: shape.value, text },
+          `Set the text of shape ${shape.value} on slide ${slide.value}`,
+        )
+      }
+
+      case 'add_slide': {
+        const rawLayout =
+          typeof args.layout === 'string' && args.layout.trim() ? args.layout.trim() : undefined
+        const layout = rawLayout ? resolveSlideLayout(rawLayout) : undefined
+        if (rawLayout && !layout) {
+          return {
+            content: `Unknown layout "${rawLayout}". Use titleSlide, titleAndContent, sectionHeader, twoContent, comparison, titleOnly, blank, contentWithCaption, or pictureWithCaption.`,
+            isError: true,
+          }
+        }
+        const title = typeof args.title === 'string' ? args.title : undefined
+        const body = typeof args.body === 'string' ? args.body : undefined
+        return stageOrApply(
+          ctx,
+          { kind: 'addSlide', layout: layout ?? undefined, title, body },
+          `Add a slide${layout ? ` (${layout})` : ''}`,
+        )
+      }
+
+      case 'delete_slides': {
+        const indices = asIndexList(args.slides ?? args.slide)
+        if (!indices) {
+          return {
+            content: 'delete_slides needs slide numbers: "slide" or "slides".',
+            isError: true,
+          }
+        }
+        return stageOrApply(
+          ctx,
+          { kind: 'deleteSlides', slides: indices },
+          `Delete ${indices.length === 1 ? `slide ${indices[0]}` : `slides ${indices.join(', ')}`}`,
+        )
+      }
+
+      case 'duplicate_slide': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        return stageOrApply(
+          ctx,
+          { kind: 'duplicateSlide', slide: slide.value },
+          `Duplicate slide ${slide.value}`,
+        )
+      }
+
+      case 'add_text_box': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const text = typeof args.text === 'string' ? args.text : null
+        if (text === null) return { content: 'add_text_box requires "text".', isError: true }
+        const geometry = geometryArgs(args)
+        if (geometry && 'error' in geometry) return { content: geometry.error, isError: true }
+        return stageOrApply(
+          ctx,
+          { kind: 'addTextBox', slide: slide.value, text, geometry },
+          `Add a text box to slide ${slide.value}`,
+        )
+      }
+
+      case 'add_shape': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const rawShape = String(args.shapeType ?? args.type ?? '')
+        const shapeType = rawShape.trim() ? resolveGeometricShape(rawShape) : null
+        if (!shapeType) {
+          return {
+            content: `Unknown shapeType "${rawShape || '(missing)'}". Use ${GEOMETRIC_SHAPE_NAMES.join(', ')}.`,
+            isError: true,
+          }
+        }
+        const geometry = geometryArgs(args)
+        if (geometry && 'error' in geometry) return { content: geometry.error, isError: true }
+        const fillColor =
+          typeof args.fillColor === 'string' && args.fillColor.trim()
+            ? (resolveColor(args.fillColor) ?? undefined)
+            : undefined
+        if (typeof args.fillColor === 'string' && args.fillColor.trim() && !fillColor) {
+          return { content: `"${args.fillColor}" is not a colour (use #RRGGBB).`, isError: true }
+        }
+        const lineColor =
+          typeof args.lineColor === 'string' && args.lineColor.trim()
+            ? (resolveColor(args.lineColor) ?? undefined)
+            : undefined
+        if (typeof args.lineColor === 'string' && args.lineColor.trim() && !lineColor) {
+          return { content: `"${args.lineColor}" is not a colour (use #RRGGBB).`, isError: true }
+        }
+        const lineWidth = given(args.lineWidth) ? Number(args.lineWidth) : undefined
+        if (lineWidth !== undefined && (!Number.isFinite(lineWidth) || lineWidth <= 0)) {
+          return { content: 'lineWidth must be a positive number of points.', isError: true }
+        }
+        return stageOrApply(
+          ctx,
+          {
+            kind: 'addShape',
+            slide: slide.value,
+            shapeType,
+            geometry,
+            text: typeof args.text === 'string' ? args.text : undefined,
+            fillColor,
+            lineColor,
+            lineWidth,
+          },
+          `Add a ${shapeType} to slide ${slide.value}`,
+        )
+      }
+
+      case 'add_image': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const data = typeof args.data === 'string' ? args.data.trim() : ''
+        if (!data) {
+          return {
+            content: 'add_image requires "data" as base64 image bytes (no data: prefix).',
+            isError: true,
+          }
+        }
+        const geometry = geometryArgs(args)
+        if (geometry && 'error' in geometry) return { content: geometry.error, isError: true }
+        return stageOrApply(
+          ctx,
+          {
+            kind: 'addImage',
+            slide: slide.value,
+            data,
+            mimeType: typeof args.mimeType === 'string' ? args.mimeType : undefined,
+            geometry,
+            altText: typeof args.altText === 'string' ? args.altText : undefined,
+          },
+          `Add a picture to slide ${slide.value}`,
+        )
+      }
+
+      case 'add_table': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const rows = normalizeTableRows(args.rows ?? args.data ?? args.values)
+        if (!rows) {
+          return {
+            content: 'add_table needs "rows" as an array of arrays of cell text.',
+            isError: true,
+          }
+        }
+        const geometry = geometryArgs(args)
+        if (geometry && 'error' in geometry) return { content: geometry.error, isError: true }
+        const columns = Math.max(...rows.map((r) => r.length))
+        return stageOrApply(
+          ctx,
+          {
+            kind: 'addTable',
+            slide: slide.value,
+            rows,
+            headerRow: args.headerRow !== false,
+            geometry,
+          },
+          `Add a ${rows.length}×${columns} table to slide ${slide.value}`,
+        )
+      }
+
+      case 'format_slide_text': {
+        const target = parseSlideTarget(args)
+        if ('error' in target) return { content: target.error, isError: true }
+        const { formatting, problems } = slideFormattingArgs(args)
+        if (!hasAnySlideFormatting(formatting)) {
+          return {
+            content:
+              problems.length > 0
+                ? `Nothing was changed. ${problems.join('; ')}.`
+                : `format_slide_text needs at least one property to change (${SLIDE_FORMATTING_KEYS.join(', ')}).`,
+            isError: true,
+          }
+        }
+        const outcome = await Promise.resolve(
+          stageOrApply(
+            ctx,
+            { kind: 'formatSlideText', target, formatting },
+            `Format ${describeSlideTarget(target)}`,
+          ),
+        )
+        return problems.length > 0
+          ? {
+              content: `${outcome.content}\nNot applied: ${problems.join('; ')}.`,
+              isError: outcome.isError,
+            }
+          : outcome
+      }
+
+      case 'delete_shape': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const shape = shapeNumberArg(args)
+        if ('error' in shape) return { content: shape.error, isError: true }
+        return stageOrApply(
+          ctx,
+          { kind: 'deleteShape', slide: slide.value, shape: shape.value },
+          `Delete shape ${shape.value} on slide ${slide.value}`,
+        )
+      }
+
+      case 'set_slide_background': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const type = String(args.type ?? args.fill ?? 'solid').toLowerCase()
+        let fill: SlideBackgroundFill
+        if (type === 'solid') {
+          const color = typeof args.color === 'string' ? args.color.trim() : ''
+          if (!color) {
+            return { content: 'A solid background needs a "color".', isError: true }
+          }
+          fill = { type: 'solid', color }
+        } else if (type === 'gradient') {
+          const raw = Array.isArray(args.stops) ? args.stops : []
+          const stops: SlideGradientStop[] = []
+          for (const item of raw) {
+            if (!item || typeof item !== 'object') continue
+            const stop = item as Record<string, unknown>
+            const color = typeof stop.color === 'string' ? stop.color.trim() : ''
+            const position = Number(stop.position)
+            if (!color || !Number.isFinite(position)) {
+              return {
+                content: 'Each gradient stop needs a "color" and a numeric "position" (0–100).',
+                isError: true,
+              }
+            }
+            stops.push({ color, position })
+          }
+          if (stops.length < 2) {
+            return { content: 'A gradient needs at least two stops.', isError: true }
+          }
+          const angle = given(args.angle) ? Number(args.angle) : undefined
+          fill = { type: 'gradient', stops, angle }
+        } else if (type === 'pattern') {
+          const pattern = typeof args.pattern === 'string' ? args.pattern.trim() : ''
+          const foregroundColor =
+            typeof args.foregroundColor === 'string' ? args.foregroundColor.trim() : ''
+          const backgroundColor =
+            typeof args.backgroundColor === 'string' ? args.backgroundColor.trim() : ''
+          if (!pattern || !foregroundColor || !backgroundColor) {
+            return {
+              content:
+                'A pattern background needs "pattern", "foregroundColor", and "backgroundColor".',
+              isError: true,
+            }
+          }
+          fill = { type: 'pattern', pattern, foregroundColor, backgroundColor }
+        } else if (type === 'picture') {
+          const data =
+            typeof args.image === 'string'
+              ? args.image.trim()
+              : typeof args.data === 'string'
+                ? args.data.trim()
+                : ''
+          if (!data) {
+            return { content: 'A picture background needs "image" as base64 data.', isError: true }
+          }
+          fill = {
+            type: 'picture',
+            data,
+            mimeType: typeof args.imageMimeType === 'string' ? args.imageMimeType : undefined,
+          }
+        } else {
+          return {
+            content: `Unknown background type "${type}". Use solid, gradient, pattern, or picture.`,
+            isError: true,
+          }
+        }
+        return stageOrApply(
+          ctx,
+          { kind: 'setSlideBackground', slide: slide.value, fill },
+          `Set the background of slide ${slide.value}`,
+        )
+      }
+
+      case 'set_alt_text': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const shape = shapeNumberArg(args)
+        if ('error' in shape) return { content: shape.error, isError: true }
+        const altText = typeof args.altText === 'string' ? args.altText : null
+        if (altText === null) return { content: 'set_alt_text requires "altText".', isError: true }
+        return stageOrApply(
+          ctx,
+          {
+            kind: 'setAltText',
+            slide: slide.value,
+            shape: shape.value,
+            altText,
+            title: typeof args.title === 'string' ? args.title : undefined,
+          },
+          `Set alt text on shape ${shape.value} of slide ${slide.value}`,
+        )
+      }
+
+      case 'add_slide_hyperlink': {
+        const url = requireString(args, 'url')
+        if (!url) return { content: 'add_slide_hyperlink requires a "url".', isError: true }
+        const target = parseSlideTarget(args)
+        if ('error' in target) return { content: target.error, isError: true }
+        return stageOrApply(
+          ctx,
+          {
+            kind: 'addSlideHyperlink',
+            target,
+            url,
+            text: typeof args.text === 'string' && args.text ? args.text : undefined,
+          },
+          `Link ${describeSlideTarget(target)} to ${url}`,
+        )
       }
 
       // ── Excel writes ──

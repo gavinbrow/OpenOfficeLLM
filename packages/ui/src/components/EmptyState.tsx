@@ -19,6 +19,13 @@ const EXCEL_SUGGESTIONS = [
   'Suggest a chart for this data',
 ]
 
+const POWERPOINT_SUGGESTIONS = [
+  'Rewrite this slide to be more concise',
+  'Tighten the bullet points on this slide',
+  'Outline a five-slide deck for this topic',
+  'Suggest a clearer title for each slide',
+]
+
 const BROWSER_SUGGESTIONS = [
   'Summarize this page',
   'What is the main argument here?',
@@ -35,9 +42,18 @@ const GENERIC_SUGGESTIONS = [
 const SUGGESTIONS_FOR_HOST: Record<DetectedHost, string[]> = {
   word: WORD_SUGGESTIONS,
   excel: EXCEL_SUGGESTIONS,
+  powerpoint: POWERPOINT_SUGGESTIONS,
   browser: BROWSER_SUGGESTIONS,
   // Detached: nothing is attached, so nothing host-specific is worth offering.
   none: GENERIC_SUGGESTIONS,
+}
+
+const TAGLINE_FOR_HOST: Record<DetectedHost, string> = {
+  word: 'Your AI assistant in Word.',
+  excel: 'Your AI assistant in Excel.',
+  powerpoint: 'Your AI assistant in PowerPoint.',
+  browser: 'Your AI assistant for the web.',
+  none: 'Your AI assistant for Office.',
 }
 
 export function EmptyState() {
@@ -71,13 +87,7 @@ export function EmptyState() {
       </div>
       <div>
         <h1 className="text-lg font-semibold text-fg">OpenOfficeLLM</h1>
-        <p className="mt-1 text-sm text-muted">
-          {host === 'word'
-            ? 'Your AI assistant in Word.'
-            : host === 'excel'
-              ? 'Your AI assistant in Excel.'
-              : 'Your AI assistant for Office.'}
-        </p>
+        <p className="mt-1 text-sm text-muted">{TAGLINE_FOR_HOST[host]}</p>
       </div>
 
       {loading ? (

@@ -105,9 +105,9 @@ export const useProposalStore = create<ProposalState>((set, get) => ({
     set({ applying: true })
     const captured = await snapshotBeforeApply()
     try {
-      // One applyEdits call for the whole batch: Word and Excel each group a
-      // single run into one undo record, so accepting five proposals still
-      // reverts with one Ctrl+Z.
+      // One applyEdits call for the whole batch: Word, Excel and PowerPoint
+      // each group a single run into one undo record, so accepting five
+      // proposals still reverts with one Ctrl+Z.
       const result = await applyOrRefuse(
         adapter,
         proposals.map((p) => p.edit),

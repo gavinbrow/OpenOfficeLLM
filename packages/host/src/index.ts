@@ -221,12 +221,14 @@ async function runInstall(opts: CliOptions): Promise<number> {
 
   console.log('[3/4] Registering the add-in with Office...')
   if (IS_DARWIN) {
-    console.log('      Copying the add-in manifest to the Word and Excel sideload folders...')
+    console.log(
+      '      Copying the add-in manifest to the Word, Excel and PowerPoint sideload folders...',
+    )
   }
   await registerAddin(written.path)
   console.log(
     IS_DARWIN
-      ? '      Copied to Word and Excel wef folders.'
+      ? '      Copied to Word, Excel and PowerPoint wef folders.'
       : '      Registered under HKCU\\...\\Office\\16.0\\WEF\\Developer.',
   )
 
@@ -238,10 +240,12 @@ async function runInstall(opts: CliOptions): Promise<number> {
     console.log(`      ${command}`)
   }
 
-  console.log('\nDone. Start the host, then in Word or Excel:')
+  console.log('\nDone. Start the host, then in Word, Excel or PowerPoint:')
   printInsertSteps()
   if (IS_DARWIN) {
-    console.log('\nIf Word or Excel was open during install, restart it — macOS re-reads the')
+    console.log(
+      '\nIf Word, Excel or PowerPoint was open during install, restart it — macOS re-reads the',
+    )
     console.log('wef folder when the app launches.')
   }
   console.log('\nThe host must be running whenever you use the add-in — Office loads the')
@@ -260,16 +264,18 @@ async function runInstall(opts: CliOptions): Promise<number> {
  */
 function printInsertSteps(): void {
   if (IS_DARWIN) {
-    console.log('  1. Restart Word or Excel (if it is open)')
+    console.log('  1. Restart Word, Excel or PowerPoint (if it is open)')
     console.log('  2. Insert tab -> Add-ins (or My Add-ins)')
     console.log('  3. Under "MY ADD-INS", click OpenOfficeLLM')
-    console.log('\n  The add-in is available in both Word and Excel.')
+    console.log('\n  The add-in is available in Word, Excel and PowerPoint.')
     return
   }
   console.log('  1. Home tab -> Add-ins')
   console.log('  2. Under "Developer Add-ins", click OpenOfficeLLM')
   console.log('  3. The OpenOfficeLLM group and its "AI Assistant" button appear on Home')
-  console.log('\n  Repeat once per Word/Excel session: sideloaded add-ins are session-scoped')
+  console.log(
+    '\n  Repeat once per Word/Excel/PowerPoint session: sideloaded add-ins are session-scoped',
+  )
   console.log('  and Office does not restore them on restart. See Docs/SPIKE-LNA.md.')
 }
 

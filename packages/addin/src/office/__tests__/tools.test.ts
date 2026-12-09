@@ -591,3 +591,299 @@ describe('read_formatting', () => {
     expect(out.isError).toBe(true)
   })
 })
+
+/** Run a PowerPoint tool in propose mode and hand back the edit it staged. */
+async function stagePpt(tool: string, args: unknown) {
+  const { adapter } = fakeAdapter({ host: 'powerpoint' })
+  const c = ctx('propose', adapter)
+  const out = await executeDocumentTool(tool, JSON.stringify(args), c.toolCtx)
+  return { out, edit: c.proposed[0]?.edit, description: c.proposed[0]?.description }
+}
+
+describe('PowerPoint tool pack', () => {
+  it('offers the PowerPoint pack, not the Word or Excel one', () => {
+    const names = toolCatalog('powerpoint', true).map((t) => t.name)
+    for (const tool of [
+      'read_selection',
+      'read_slide',
+      'read_presentation',
+      'search_document',
+      'read_formatting',
+      'set_shape_text',
+      'add_slide',
+      'delete_slides',
+      'duplicate_slide',
+      'add_text_box',
+      'add_shape',
+      'add_image',
+      'add_table',
+      'format_slide_text',
+      'delete_shape',
+      'set_slide_background',
+      'set_alt_text',
+      'add_slide_hyperlink',
+      'replace_all',
+    ]) {
+      expect(names).toContain(tool)
+    }
+    expect(names).not.toContain('replace_paragraph')
+    expect(names).not.toContain('write_formula')
+  })
+
+  it('withholds PowerPoint write tools when writes are not allowed', () => {
+    const names = toolCatalog('powerpoint', false).map((t) => t.name)
+    expect(names).toContain('read_slide')
+    expect(names).toContain('read_formatting')
+    expect(names.some(isWriteTool)).toBe(false)
+  })
+
+  it('read_slide reads the current slide with the deck outline', async () => {
+    const { adapter } = fakeAdapter({ host: 'powerpoint' })
+    const out = await executeDocumentTool('read_slide', '{}', ctx('propose', adapter).toolCtx)
+    expect(out.isError).toBe(false)
+    expect(out.content).toContain('context for slide')
+    expect(out.content).toContain('OUTLINE')
+  })
+
+  it('read_presentation reads the whole deck', async () => {
+    const { adapter } = fakeAdapter({ host: 'powerpoint' })
+    const out = await executeDocumentTool(
+      'read_presentation',
+      '{}',
+      ctx('propose', adapter).toolCtx,
+    )
+    expect(out.content).toContain('context for presentation')
+  })
+
+  it('stages setting one shape’s text', async () => {
+    const { edit, out } = await stagePpt('set_shape_text', { slide: 2, shape: 1, text: 'New' })
+    expect(out.isError).toBe(false)
+    expect(edit).toEqual({ kind: 'setShapeText', slide: 2, shape: 1, text: 'New' })
+  })
+
+  it('requires both slide and shape for set_shape_text', async () => {
+    expect((await stagePpt('set_shape_text', { shape: 1, text: 'x' })).out.isError).toBe(true)
+    expect((await stagePpt('set_shape_text', { slide: 1, text: 'x' })).out.isError).toBe(true)
+  })
+
+  it('accepts a layout alias and omits an unnamed layout', async () => {
+    const named = await stagePpt('add_slide', { layout: 'Title and Content', title: 'T' })
+    expect(named.edit).toEqual({
+      kind: 'addSlide',
+      layout: 'titleAndContent',
+      title: 'T',
+      body: undefined,
+    })
+    const plain = await stagePpt('add_slide', {})
+    expect(plain.edit).toMatchObject({ kind: 'addSlide', layout: undefined })
+  })
+
+  it('rejects a layout PowerPoint does not have', async () => {
+    const { out } = await stagePpt('add_slide', { layout: 'wizardry' })
+    expect(out.isError).toBe(true)
+    expect(out.content).toContain('Unknown layout')
+  })
+
+  it('deletes a single slide or a list', async () => {
+    expect((await stagePpt('delete_slides', { slide: 3 })).edit).toEqual({
+      kind: 'deleteSlides',
+      slides: [3],
+    })
+    expect((await stagePpt('delete_slides', { slides: [1, 4] })).edit).toMatchObject({
+      slides: [1, 4],
+    })
+    expect((await stagePpt('delete_slides', {})).out.isError).toBe(true)
+  })
+
+  it('carries geometry from inches into the edit', async () => {
+    const { edit } = await stagePpt('add_text_box', {
+      slide: 0,
+      text: 'Note',
+      left: 1,
+      top: 2,
+      width: 3,
+      height: 0.5,
+    })
+    expect(edit).toMatchObject({
+      kind: 'addTextBox',
+      geometry: { left: 1, top: 2, width: 3, height: 0.5 },
+    })
+  })
+
+  it('stages a shape with fill and line colours', async () => {
+    const { edit } = await stagePpt('add_shape', {
+      slide: 0,
+      shapeType: 'circle',
+      fillColor: 'C00000',
+      lineColor: '#000000',
+    })
+    expect(edit).toMatchObject({
+      kind: 'addShape',
+      shapeType: 'ellipse',
+      fillColor: '#C00000',
+      lineColor: '#000000',
+    })
+  })
+
+  it('rejects a shape it does not know', async () => {
+    const { out } = await stagePpt('add_shape', { slide: 0, shapeType: 'dodecahedron' })
+    expect(out.isError).toBe(true)
+    expect(out.content).toContain('Unknown shapeType')
+  })
+
+  it('takes a table as rows of cells', async () => {
+    const { edit } = await stagePpt('add_table', {
+      slide: 1,
+      rows: [
+        ['Region', 'Revenue'],
+        ['North', 1200],
+      ],
+    })
+    expect(edit).toMatchObject({
+      kind: 'addTable',
+      slide: 1,
+      headerRow: true,
+      rows: [
+        ['Region', 'Revenue'],
+        ['North', '1200'],
+      ],
+    })
+  })
+
+  it('builds a solid slide background', async () => {
+    const { edit } = await stagePpt('set_slide_background', {
+      slide: 2,
+      type: 'solid',
+      color: '#123456',
+    })
+    expect(edit).toEqual({
+      kind: 'setSlideBackground',
+      slide: 2,
+      fill: { type: 'solid', color: '#123456' },
+    })
+  })
+
+  it('builds a pattern slide background', async () => {
+    const { edit } = await stagePpt('set_slide_background', {
+      slide: 0,
+      type: 'pattern',
+      pattern: 'percent50',
+      foregroundColor: '#000000',
+      backgroundColor: '#ffffff',
+    })
+    expect(edit).toMatchObject({
+      fill: {
+        type: 'pattern',
+        pattern: 'percent50',
+        foregroundColor: '#000000',
+        backgroundColor: '#ffffff',
+      },
+    })
+  })
+
+  it('rejects an unknown background type', async () => {
+    const { out } = await stagePpt('set_slide_background', { slide: 0, type: 'plaid' })
+    expect(out.isError).toBe(true)
+    expect(out.content).toContain('Unknown background type')
+  })
+
+  it('stages formatting for a slide or shape', async () => {
+    const { edit } = await stagePpt('format_slide_text', {
+      slide: 1,
+      shape: 2,
+      bold: true,
+      alignment: 'center',
+      bullet: false,
+      level: 1,
+    })
+    expect(edit).toMatchObject({
+      kind: 'formatSlideText',
+      target: { kind: 'shape', slide: 1, shape: 2 },
+      formatting: { bold: true, alignment: 'center', bullet: false, level: 1 },
+    })
+  })
+
+  it('prefers a phrase over a shape number', async () => {
+    const { edit } = await stagePpt('format_slide_text', {
+      slide: 1,
+      shape: 2,
+      find: 'budget',
+      bold: true,
+    })
+    expect(edit).toMatchObject({ target: { kind: 'search', search: 'budget' } })
+  })
+
+  // PowerPoint's API has no paragraph spacing. Reporting it beats pretending the
+  // request worked, and the rest of the formatting still applies.
+  it('names a property PowerPoint cannot set while staging the rest', async () => {
+    const { out, edit } = await stagePpt('format_slide_text', {
+      slide: 0,
+      bold: true,
+      lineSpacing: 24,
+    })
+    expect(edit).toMatchObject({ formatting: { bold: true } })
+    expect(out.content).toContain('Not applied')
+    expect(out.content).toContain('lineSpacing')
+  })
+
+  it('refuses a formatting call with nothing PowerPoint can change', async () => {
+    const { out } = await stagePpt('format_slide_text', { slide: 0, lineSpacing: 24 })
+    expect(out.isError).toBe(true)
+    expect(out.content).toContain('Nothing was changed')
+  })
+
+  it('stages alt text and a hyperlink', async () => {
+    expect(
+      (await stagePpt('set_alt_text', { slide: 0, shape: 1, altText: 'Chart', title: 'T' })).edit,
+    ).toEqual({ kind: 'setAltText', slide: 0, shape: 1, altText: 'Chart', title: 'T' })
+
+    expect(
+      (await stagePpt('add_slide_hyperlink', { url: 'https://x.test', slide: 0, shape: 1 })).edit,
+    ).toMatchObject({
+      kind: 'addSlideHyperlink',
+      target: { kind: 'shape', slide: 0, shape: 1 },
+      url: 'https://x.test',
+    })
+  })
+
+  // PowerPoint's readFormatting takes the host-neutral TextTarget; the tool
+  // encodes slide/shape addressing in `paragraphs`.
+  it('reports formatting for a slide and shape', async () => {
+    const { adapter } = fakeAdapter({
+      host: 'powerpoint',
+      readFormatting: vi.fn(async () => 'report'),
+    })
+    const out = await executeDocumentTool(
+      'read_formatting',
+      '{"slide":1,"shape":2}',
+      ctx('propose', adapter).toolCtx,
+    )
+    expect(out.content).toBe('report')
+    expect(adapter.readFormatting).toHaveBeenCalledWith({
+      kind: 'paragraphs',
+      paragraphs: [1, 2],
+    })
+  })
+
+  it('counts the new PowerPoint tools as writes', () => {
+    for (const tool of [
+      'set_shape_text',
+      'add_slide',
+      'delete_slides',
+      'duplicate_slide',
+      'add_text_box',
+      'add_shape',
+      'add_image',
+      'add_table',
+      'format_slide_text',
+      'delete_shape',
+      'set_slide_background',
+      'set_alt_text',
+      'add_slide_hyperlink',
+      'replace_all',
+    ]) {
+      expect(isWriteTool(tool)).toBe(true)
+    }
+    expect(isWriteTool('read_presentation')).toBe(false)
+  })
+})

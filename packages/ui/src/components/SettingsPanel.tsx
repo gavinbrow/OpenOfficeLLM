@@ -168,7 +168,7 @@ function SettingsPanelInner() {
                   useUiStore.getState().setTheme(v)
                 }}
               >
-                <option value="office">Follow Word / Excel</option>
+                <option value="office">Follow Office</option>
                 <option value="light">Light</option>
                 <option value="dark">Dark</option>
               </select>
@@ -230,6 +230,13 @@ function SettingsPanelInner() {
                     setDraft({ ...draft, defaultMode: { ...draft.defaultMode, excel: v } })
                   }
                 />
+                <ModeDefaultSelect
+                  label="PowerPoint"
+                  value={draft.defaultMode.powerpoint}
+                  onChange={(v) =>
+                    setDraft({ ...draft, defaultMode: { ...draft.defaultMode, powerpoint: v } })
+                  }
+                />
               </div>
             </section>
           )}
@@ -264,6 +271,17 @@ function SettingsPanelInner() {
                     value={draft.defaultContext.excel}
                     onChange={(v) =>
                       setDraft({ ...draft, defaultContext: { ...draft.defaultContext, excel: v } })
+                    }
+                  />
+                  <ContextDefaultSelect
+                    label="PowerPoint"
+                    host="powerpoint"
+                    value={draft.defaultContext.powerpoint}
+                    onChange={(v) =>
+                      setDraft({
+                        ...draft,
+                        defaultContext: { ...draft.defaultContext, powerpoint: v },
+                      })
                     }
                   />
                 </>
@@ -461,6 +479,8 @@ const SCOPE_OPTION_LABEL: Record<ContextScope, string> = {
   document: 'Document',
   sheet: 'Sheet',
   range: 'Range',
+  slide: 'Current slide',
+  presentation: 'Whole deck',
   page: 'Page',
 }
 
@@ -721,6 +741,14 @@ function splitArgs(raw: string): string[] {
 
 // ─── Skills ────────────────────────────────────────────────────────────────
 
+/** Hosts a user-authored skill can target, with the names people know. */
+const SKILL_HOSTS: { id: HostKind; label: string }[] = [
+  { id: 'word', label: 'Word' },
+  { id: 'excel', label: 'Excel' },
+  { id: 'powerpoint', label: 'PowerPoint' },
+  { id: 'browser', label: 'Browser' },
+]
+
 function SkillsSection({ draft, setDraft }: { draft: Settings; setDraft: (s: Settings) => void }) {
   const skills = useSkillsStore((s) => s.skills)
   const userDir = useSkillsStore((s) => s.userDir)
@@ -845,20 +873,20 @@ function NewSkillForm({
         value={prompt}
         onChange={(e) => setPrompt(e.target.value)}
       />
-      <div className="mb-1.5 flex gap-3 text-xs text-muted">
-        {(['word', 'excel', 'browser'] as const).map((h) => (
-          <label key={h} className="flex items-center gap-1">
+      <div className="mb-1.5 flex flex-wrap gap-3 text-xs text-muted">
+        {SKILL_HOSTS.map((h) => (
+          <label key={h.id} className="flex items-center gap-1">
             <input
               type="checkbox"
-              checked={hosts.includes(h)}
+              checked={hosts.includes(h.id)}
               onChange={(e) =>
-                setHosts(e.target.checked ? [...hosts, h] : hosts.filter((x) => x !== h))
+                setHosts(e.target.checked ? [...hosts, h.id] : hosts.filter((x) => x !== h.id))
               }
             />
-            {h === 'word' ? 'Word' : h === 'excel' ? 'Excel' : 'Browser'}
+            {h.label}
           </label>
         ))}
-        <span className="text-faint">(neither = both)</span>
+        <span className="text-faint">(none = all hosts)</span>
       </div>
       <div className="flex justify-end gap-2">
         <button className="btn btn-ghost px-2 py-1 text-xs" onClick={onCancel}>

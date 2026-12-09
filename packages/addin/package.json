@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "React task pane for OpenOfficeLLM \u2014 chat surface for Word and Excel, served by the local host service.",
+  "description": "React task pane for OpenOfficeLLM \u2014 chat surface for Word, Excel and PowerPoint, served by the local host service.",
   "scripts": {
     "dev": "vite",
     "gen:icons": "node ../../scripts/gen-icons.mjs --out public --sizes 16,32,64,80",

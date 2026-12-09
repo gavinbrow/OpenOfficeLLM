@@ -1,6 +1,6 @@
 # The Chrome extension
 
-The same assistant as the Word and Excel task pane, in a browser side panel,
+The same assistant as the Word, Excel and PowerPoint task pane, in a browser side panel,
 reading the tab you are looking at.
 
 It is not a separate product and not a separate codebase. Both shells mount the
@@ -134,7 +134,7 @@ The extension is inherently cross-platform; the host is what needed work.
   looking at, never from a background start.
 - **Office add-in registration** (`--install`) is now platform-dispatched. On
   macOS the manifest is copied into each Office app's sideload folder
-  (`~/Library/Containers/com.microsoft.{Word,Excel}/Data/Documents/wef/`),
+  (`~/Library/Containers/com.microsoft.{Word,Excel,Powerpoint}/Data/Documents/wef/`),
   which Office re-reads at launch, and autostart is a per-user LaunchAgent
   (`~/Library/LaunchAgents/com.openofficellm.host.plist`) instead of the
   registry `Run` key. Windows keeps `HKCU\...\WEF\Developer` unchanged.

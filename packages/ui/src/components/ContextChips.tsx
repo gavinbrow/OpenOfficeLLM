@@ -20,6 +20,8 @@ const SCOPE_LABEL: Record<ContextScope, string> = {
   document: 'Whole document',
   sheet: 'Whole sheet',
   range: 'Selected range',
+  slide: 'Current slide',
+  presentation: 'Whole deck',
   page: 'Whole page',
 }
 

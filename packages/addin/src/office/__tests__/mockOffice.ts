@@ -633,7 +633,6 @@ export function installExcelMock(
   const active = sheets.find((s) => s.name === primary.name) ?? sheets[0] ?? primary
   for (const s of sheets) s.sheets = sheets
 
-  const selectedSize = initial.selectedSize ?? [1, 1]
   const usedRow = initial.usedRangeRowIndex ?? 0
   const usedCol = initial.usedRangeColumnIndex ?? 0
 
@@ -820,4 +819,832 @@ function parseRange(addr: string): { row: number; col: number; rows: number; col
 export function uninstallOfficeMocks(): void {
   delete (globalThis as Record<string, unknown>).Word
   delete (globalThis as Record<string, unknown>).Excel
+  delete (globalThis as Record<string, unknown>).PowerPoint
+  delete (globalThis as Record<string, unknown>).Office
+}
+
+// ─── PowerPoint ──────────────────────────────────────────────────────────
+
+export interface MockPptFont {
+  bold?: boolean | null
+  italic?: boolean | null
+  underline?: string | null
+  strikeThrough?: boolean | null
+  superscript?: boolean | null
+  subscript?: boolean | null
+  allCaps?: boolean | null
+  color?: string | null
+  size?: number | null
+  fontName?: string | null
+}
+
+export interface MockPptShape {
+  id: string
+  name: string
+  /** PowerPoint.ShapeType value: Placeholder, TextBox, GeometricShape, Table… */
+  type: string
+  text: string
+  /** Present for placeholder shapes; what the title/body lookup reads. */
+  placeholderType?: string
+  table?: { rowCount: number; columnCount: number; values: string[][] }
+  left: number
+  top: number
+  width: number
+  height: number
+  font: MockPptFont
+  alignment?: string | null
+  level?: number
+  bullet?: boolean
+  altTextDescription?: string
+  altTextTitle?: string
+  fill?: { solid?: string; image?: string }
+  line?: { color?: string; weight?: number; visible?: boolean }
+  /** Per-cell formatting, keyed "row,col", so table formatting survives the
+   *  proxy that wrote it. */
+  cellFonts?: Record<string, MockPptFont>
+  cellAlignment?: Record<string, string | null>
+  cellLevel?: Record<string, number>
+  deleted?: boolean
+}
+
+export interface MockPptSlide {
+  id: string
+  shapes: MockPptShape[]
+  height?: number
+  width?: number
+}
+
+export interface MockPptSlideSpec {
+  title?: string
+  shapes?: Array<{
+    text?: string
+    type?: string
+    name?: string
+    placeholderType?: string
+    table?: string[][]
+    left?: number
+    top?: number
+    width?: number
+    height?: number
+  }>
+}
+
+export interface MockPptBackgroundRecord {
+  slide: number
+  type: string
+  color?: string
+  pattern?: string
+  foregroundColor?: string
+  backgroundColor?: string
+  image?: string
+  gradientType?: string
+}
+
+export interface MockPptHyperlink {
+  text: string
+  url: string
+}
+
+/** A text range handed out by the mock, so tests can assert on formatting that
+ *  landed on a search hit or a slide as a whole. */
+export interface MockPptRangeRecord {
+  text: string
+  font: MockPptFont
+  alignment?: string | null
+  level?: number
+  bullet?: boolean
+}
+
+export interface PowerPointState {
+  slides: MockPptSlide[]
+  /** Text reported as selected, or '' when nothing is. */
+  selectionText: string
+  /** Which slide the selection / current slide is on. */
+  selectionSlide: number
+  requirementVersion: string
+  /** Base64 payloads passed to insertSlidesFromBase64. */
+  insertedBase64: string[]
+  /** How many times slides were exported for duplication. */
+  exportedSlides: number
+  backgrounds: MockPptBackgroundRecord[]
+  hyperlinks: MockPptHyperlink[]
+  ranges: MockPptRangeRecord[]
+  /** Table style changes, for the header-row assertion. */
+  tableStyles: Array<{ firstRowHighlighted: boolean }>
+  nextId: number
+  nextSlideId: number
+  addSlideCalls: number
+}
+
+/** Compare dotted requirement versions. 1.10 > 1.8 > 1.4. */
+function versionAtLeast(version: string, minimum: string): boolean {
+  const a = version.split('.').map((n) => Number(n) || 0)
+  const b = minimum.split('.').map((n) => Number(n) || 0)
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    const x = a[i] ?? 0
+    const y = b[i] ?? 0
+    if (x !== y) return x > y
+  }
+  return true
+}
+
+function defaultFont(): MockPptFont {
+  return {}
+}
+
+/**
+ * Install a fake `PowerPoint` (and the `Office` requirement probe it reads).
+ *
+ * Mutations that add or remove slides/shapes are queued and flushed on
+ * `sync()`, exactly as the real API does — which is what lets the tests prove
+ * that a rejected batch committed nothing. Property writes are recorded rather
+ * than swallowed, so a formatter that sets nothing cannot pass.
+ */
+export function installPowerPointMock(
+  initial: {
+    slides?: MockPptSlideSpec[]
+    selectionText?: string
+    selectionSlide?: number
+    /** Highest PowerPointApi requirement set this fake build supports. */
+    requirementVersion?: string
+  } = {},
+): PowerPointState {
+  const state: PowerPointState = {
+    slides: [],
+    selectionText: initial.selectionText ?? '',
+    selectionSlide: initial.selectionSlide ?? 0,
+    requirementVersion: initial.requirementVersion ?? '1.10',
+    insertedBase64: [],
+    exportedSlides: 0,
+    backgrounds: [],
+    hyperlinks: [],
+    ranges: [],
+    tableStyles: [],
+    nextId: 1,
+    nextSlideId: 1,
+    addSlideCalls: 0,
+  }
+
+  const makeShape = (
+    partial: Partial<MockPptShape> & { type?: string; text?: string },
+  ): MockPptShape => {
+    const table = partial.table
+      ? {
+          rowCount: partial.table.rowCount,
+          columnCount: partial.table.columnCount,
+          values: partial.table.values.map((row) => [...row]),
+        }
+      : undefined
+    return {
+      id: `shape-${state.nextId++}`,
+      name: partial.name ?? `${partial.type ?? 'Shape'} ${state.nextId}`,
+      type: partial.type ?? 'TextBox',
+      text: partial.text ?? '',
+      placeholderType: partial.placeholderType,
+      table,
+      left: partial.left ?? 72,
+      top: partial.top ?? 72,
+      width: partial.width ?? 200,
+      height: partial.height ?? 100,
+      font: { ...defaultFont(), ...partial.font },
+      alignment: partial.alignment ?? 'Left',
+      level: partial.level ?? 0,
+      bullet: partial.bullet ?? false,
+      fill: partial.fill,
+      line: partial.line,
+    }
+  }
+
+  // Seed slides from specs.
+  state.slides = (initial.slides ?? []).map((spec) => {
+    const shapes: MockPptShape[] = []
+    if (spec.title !== undefined) {
+      shapes.push(
+        makeShape({
+          type: 'Placeholder',
+          placeholderType: 'Title',
+          name: 'Title 1',
+          text: spec.title,
+        }),
+      )
+    }
+    for (const shapeSpec of spec.shapes ?? []) {
+      const table = shapeSpec.table
+        ? {
+            rowCount: shapeSpec.table.length,
+            columnCount: Math.max(0, ...shapeSpec.table.map((r) => r.length)),
+            values: shapeSpec.table.map((r) => [...r]),
+          }
+        : undefined
+      shapes.push(
+        makeShape({
+          type: shapeSpec.type ?? (table ? 'Table' : 'Placeholder'),
+          name: shapeSpec.name ?? (table ? 'Table' : 'Content'),
+          placeholderType: shapeSpec.placeholderType ?? (table ? undefined : 'Body'),
+          text: shapeSpec.text ?? '',
+          table,
+          left: shapeSpec.left,
+          top: shapeSpec.top,
+          width: shapeSpec.width,
+          height: shapeSpec.height,
+        }),
+      )
+    }
+    return { id: `slide-${state.nextSlideId++}`, shapes }
+  })
+
+  // The deck's single master's layouts. `type` is what the adapter matches on;
+  // `name` is what a localized deck would present.
+  const layouts = [
+    { id: 'layout-title', name: 'Title Slide', type: 'Title' },
+    { id: 'layout-content', name: 'Title and Content', type: 'Text' },
+    { id: 'layout-section', name: 'Section Header', type: 'SectionHeader' },
+    { id: 'layout-two', name: 'Two Content', type: 'TwoColumnText' },
+    { id: 'layout-comparison', name: 'Comparison', type: 'Comparison' },
+    { id: 'layout-titleonly', name: 'Title Only', type: 'TitleOnly' },
+    { id: 'layout-blank', name: 'Blank', type: 'Blank' },
+    { id: 'layout-caption', name: 'Content with Caption', type: 'ContentWithCaption' },
+    { id: 'layout-picture', name: 'Picture with Caption', type: 'PictureWithCaption' },
+  ]
+
+  /** Shapes a PowerPoint layout starts with. */
+  function shapesForLayout(layoutId: string | undefined): MockPptShape[] {
+    const layout = layouts.find((l) => l.id === layoutId) ?? layouts[1]
+    const title = () =>
+      makeShape({ type: 'Placeholder', placeholderType: 'Title', name: 'Title 1', text: '' })
+    if (layout.type === 'Blank') return []
+    if (layout.type === 'TitleOnly') return [title()]
+    if (layout.type === 'Title') {
+      return [
+        title(),
+        makeShape({
+          type: 'Placeholder',
+          placeholderType: 'Subtitle',
+          name: 'Subtitle 2',
+          text: '',
+        }),
+      ]
+    }
+    return [
+      title(),
+      makeShape({ type: 'Placeholder', placeholderType: 'Body', name: 'Content 2', text: '' }),
+    ]
+  }
+
+  function liveSlides(): MockPptSlide[] {
+    return state.slides.filter((s) => !(s as { deleted?: boolean }).deleted)
+  }
+
+  function slideIndex(slide: MockPptSlide): number {
+    return liveSlides().indexOf(slide)
+  }
+
+  async function run<T>(cb: (context: unknown) => Promise<T>): Promise<T> {
+    const pending: Array<() => void> = []
+
+    const fontProxy = (sink: MockPptFont) =>
+      new Proxy({} as MockPptFont, {
+        set: (_t, key, value) => {
+          sink[String(key) as keyof MockPptFont] = value as never
+          return true
+        },
+        get: (_t, key) =>
+          key === 'load' ? () => undefined : sink[String(key) as keyof MockPptFont],
+      })
+
+    const paragraphProxy = (target: {
+      alignmentSink: { alignment?: string | null }
+      levelSink: { level?: number }
+      bulletSink: { bullet?: boolean }
+    }) => ({
+      get horizontalAlignment() {
+        return target.alignmentSink.alignment ?? null
+      },
+      set horizontalAlignment(v: string | null) {
+        target.alignmentSink.alignment = v
+      },
+      get indentLevel() {
+        return target.levelSink.level ?? 0
+      },
+      set indentLevel(v: number) {
+        target.levelSink.level = v
+      },
+      bulletFormat: {
+        get visible() {
+          return target.bulletSink.bullet ?? false
+        },
+        set visible(v: boolean) {
+          target.bulletSink.bullet = v
+        },
+        load: () => undefined,
+      },
+      load: () => undefined,
+    })
+
+    function makeRangeProxy(
+      record: MockPptRangeRecord,
+      _shape: MockPptShape | null,
+      onSetText?: (text: string) => void,
+      paragraphTarget: MockPptRangeRecord | MockPptShape = record,
+    ) {
+      const range: Record<string, unknown> = {
+        load: () => undefined,
+        get text() {
+          return record.text
+        },
+        set text(v: string) {
+          record.text = v
+          onSetText?.(v)
+        },
+        font: fontProxy(record.font),
+        paragraphFormat: paragraphProxy({
+          alignmentSink: paragraphTarget,
+          levelSink: paragraphTarget,
+          bulletSink: paragraphTarget,
+        }),
+        getSubstring: (start: number, length?: number) => {
+          const text = record.text.slice(start, length === undefined ? undefined : start + length)
+          const sub: MockPptRangeRecord = { text, font: {} }
+          state.ranges.push(sub)
+          return makeRangeProxy(sub, _shape)
+        },
+        setHyperlink: (options?: { address?: string }) => {
+          state.hyperlinks.push({ text: record.text, url: String(options?.address ?? '') })
+          return { load: () => undefined }
+        },
+        get isNullObject() {
+          return false
+        },
+      }
+      return range
+    }
+
+    function textFrameProxy(shape: MockPptShape) {
+      const record: MockPptRangeRecord = {
+        text: shape.text,
+        font: shape.font,
+        alignment: shape.alignment,
+        level: shape.level,
+        bullet: shape.bullet,
+      }
+      state.ranges.push(record)
+      const range = makeRangeProxy(
+        record,
+        shape,
+        (text) => {
+          shape.text = text
+          record.text = text
+        },
+        shape,
+      )
+      return {
+        load: () => undefined,
+        get isNullObject() {
+          return false
+        },
+        textRange: range,
+        hasText: shape.text.length > 0,
+        getParentShape: () => shapeProxy(shape),
+      }
+    }
+
+    function nullTextFrame() {
+      return {
+        load: () => undefined,
+        isNullObject: true,
+        get textRange() {
+          throw new Error('InvalidArgument: the shape has no text frame')
+        },
+      }
+    }
+
+    function cellProxy(shape: MockPptShape, row: number, col: number) {
+      const table = shape.table!
+      const key = `${row},${col}`
+      shape.cellFonts ??= {}
+      shape.cellAlignment ??= {}
+      shape.cellLevel ??= {}
+      shape.cellFonts[key] ??= {}
+      shape.cellAlignment[key] ??= 'Left'
+      shape.cellLevel[key] ??= 0
+      const cellTarget = {
+        text: table.values[row]?.[col] ?? '',
+        font: shape.cellFonts[key],
+        alignment: shape.cellAlignment[key],
+        level: shape.cellLevel[key],
+      }
+      const cell = {
+        load: () => undefined,
+        get text() {
+          return cellTarget.text
+        },
+        set text(v: string) {
+          cellTarget.text = v
+          if (!table.values[row]) table.values[row] = []
+          table.values[row][col] = v
+        },
+        font: fontProxy(cellTarget.font),
+        get horizontalAlignment() {
+          return shape.cellAlignment![key]
+        },
+        set horizontalAlignment(v: string | null) {
+          shape.cellAlignment![key] = v
+        },
+        get indentLevel() {
+          return shape.cellLevel![key]
+        },
+        set indentLevel(v: number) {
+          shape.cellLevel![key] = v
+        },
+        get isNullObject() {
+          return false
+        },
+      }
+      return cell
+    }
+
+    function tableProxy(shape: MockPptShape) {
+      const table = shape.table!
+      return {
+        load: () => undefined,
+        get rowCount() {
+          return table.rowCount
+        },
+        get columnCount() {
+          return table.columnCount
+        },
+        get values() {
+          return table.values.map((row) => [...row])
+        },
+        getCellOrNullObject: (row: number, col: number) => cellProxy(shape, row, col),
+        getShape: () => shapeProxy(shape),
+        styleSettings: {
+          load: () => undefined,
+          set isFirstRowHighlighted(v: boolean) {
+            state.tableStyles.push({ firstRowHighlighted: v })
+          },
+          get isFirstRowHighlighted() {
+            return false
+          },
+        },
+      }
+    }
+
+    function shapeProxy(shape: MockPptShape) {
+      const shapeRef: Record<string, unknown> = {
+        load: () => undefined,
+        get id() {
+          return shape.id
+        },
+        get name() {
+          return shape.name
+        },
+        set name(v: string) {
+          shape.name = v
+        },
+        get type() {
+          return shape.type
+        },
+        get left() {
+          return shape.left
+        },
+        set left(v: number) {
+          shape.left = v
+        },
+        get top() {
+          return shape.top
+        },
+        set top(v: number) {
+          shape.top = v
+        },
+        get width() {
+          return shape.width
+        },
+        set width(v: number) {
+          shape.width = v
+        },
+        get height() {
+          return shape.height
+        },
+        set height(v: number) {
+          shape.height = v
+        },
+        get altTextDescription() {
+          return shape.altTextDescription ?? ''
+        },
+        set altTextDescription(v: string) {
+          shape.altTextDescription = v
+        },
+        get altTextTitle() {
+          return shape.altTextTitle ?? ''
+        },
+        set altTextTitle(v: string) {
+          shape.altTextTitle = v
+        },
+        get placeholderFormat() {
+          return {
+            load: () => undefined,
+            get type() {
+              return shape.placeholderType ?? null
+            },
+          }
+        },
+        // office-js#6906: reading textFrame of a table throws, and so does a
+        // picture or a line. Reproducing that is the point of the mock.
+        get textFrame() {
+          if (shape.type === 'Table' || shape.type === 'Image' || shape.type === 'Line') {
+            throw new Error('InvalidArgument: the shape does not support a text frame')
+          }
+          return textFrameProxy(shape)
+        },
+        getTextFrameOrNullObject: () => {
+          if (shape.type === 'Table' || shape.type === 'Image' || shape.type === 'Line') {
+            return nullTextFrame()
+          }
+          return textFrameProxy(shape)
+        },
+        getTable: () => {
+          if (shape.type !== 'Table' || !shape.table) {
+            throw new Error('InvalidArgument: the shape is not a table')
+          }
+          return tableProxy(shape)
+        },
+        fill: {
+          load: () => undefined,
+          setSolidColor: (color: string) => {
+            shape.fill = { ...shape.fill, solid: color }
+          },
+          setImage: (data: string) => {
+            shape.fill = { ...shape.fill, image: data }
+          },
+        },
+        lineFormat: {
+          load: () => undefined,
+          get color() {
+            return shape.line?.color ?? ''
+          },
+          set color(v: string) {
+            shape.line = { ...shape.line, color: v }
+          },
+          get weight() {
+            return shape.line?.weight ?? 1
+          },
+          set weight(v: number) {
+            shape.line = { ...shape.line, weight: v }
+          },
+          get visible() {
+            return shape.line?.visible ?? true
+          },
+          set visible(v: boolean) {
+            shape.line = { ...shape.line, visible: v }
+          },
+        },
+        delete: () => {
+          pending.push(() => {
+            shape.deleted = true
+            const owner = state.slides.find((candidate) => candidate.shapes.includes(shape))
+            const at = owner ? owner.shapes.indexOf(shape) : -1
+            if (at >= 0) owner!.shapes.splice(at, 1)
+          })
+        },
+      }
+      return shapeRef
+    }
+
+    function shapesCollection(slideRef: MockPptSlide) {
+      return {
+        load: () => undefined,
+        get items() {
+          return slideRef.shapes.map(shapeProxy)
+        },
+        getCount: () => ({ value: slideRef.shapes.length }),
+        getItemAt: (index: number) => shapeProxy(slideRef.shapes[index]),
+        addTextBox: (text: string, options?: Record<string, number>) => {
+          const created = makeShape({
+            type: 'TextBox',
+            name: `TextBox ${state.nextId}`,
+            text,
+            left: options?.left,
+            top: options?.top,
+            width: options?.width,
+            height: options?.height,
+          })
+          pending.push(() => slideRef.shapes.push(created))
+          return shapeProxy(created)
+        },
+        addGeometricShape: (type: string, options?: Record<string, number>) => {
+          const created = makeShape({
+            type: 'GeometricShape',
+            name: `${type} ${state.nextId}`,
+            left: options?.left,
+            top: options?.top,
+            width: options?.width,
+            height: options?.height,
+          })
+          pending.push(() => slideRef.shapes.push(created))
+          return shapeProxy(created)
+        },
+        addLine: (_connector?: string, options?: Record<string, number>) => {
+          const created = makeShape({
+            type: 'Line',
+            name: `Line ${state.nextId}`,
+            left: options?.left,
+            top: options?.top,
+            width: options?.width ?? 200,
+            height: options?.height ?? 0,
+          })
+          pending.push(() => slideRef.shapes.push(created))
+          return shapeProxy(created)
+        },
+        addTable: (rowCount: number, columnCount: number, options?: Record<string, unknown>) => {
+          const values = (options?.values as string[][] | undefined) ?? []
+          const grid = Array.from({ length: rowCount }, (_, r) =>
+            Array.from({ length: columnCount }, (_, c) => values[r]?.[c] ?? ''),
+          )
+          const created = makeShape({
+            type: 'Table',
+            name: `Table ${state.nextId}`,
+            left: options?.left as number | undefined,
+            top: options?.top as number | undefined,
+            width: options?.width as number | undefined,
+            height: options?.height as number | undefined,
+            table: { rowCount, columnCount, values: grid },
+          })
+          pending.push(() => slideRef.shapes.push(created))
+          return shapeProxy(created)
+        },
+      }
+    }
+
+    function backgroundProxy(slideRef: MockPptSlide) {
+      const index = slideIndex(slideRef)
+      return {
+        load: () => undefined,
+        fill: {
+          load: () => undefined,
+          get type() {
+            return 'Solid'
+          },
+          setSolidFill: (options?: { color?: string }) => {
+            state.backgrounds.push({ slide: index, type: 'solid', color: options?.color })
+          },
+          setGradientFill: (options?: { type?: string }) => {
+            state.backgrounds.push({ slide: index, type: 'gradient', gradientType: options?.type })
+          },
+          setPatternFill: (options?: {
+            pattern?: string
+            foregroundColor?: string
+            backgroundColor?: string
+          }) => {
+            state.backgrounds.push({
+              slide: index,
+              type: 'pattern',
+              pattern: options?.pattern,
+              foregroundColor: options?.foregroundColor,
+              backgroundColor: options?.backgroundColor,
+            })
+          },
+          setPictureOrTextureFill: (options?: { imageBase64?: string }) => {
+            state.backgrounds.push({ slide: index, type: 'picture', image: options?.imageBase64 })
+          },
+        },
+      }
+    }
+
+    function slideProxy(slideRef: MockPptSlide) {
+      return {
+        load: () => undefined,
+        get id() {
+          return slideRef.id
+        },
+        get index() {
+          return slideIndex(slideRef)
+        },
+        shapes: shapesCollection(slideRef),
+        background: backgroundProxy(slideRef),
+        layout: {
+          load: () => undefined,
+          id: 'layout-content',
+          name: 'Title and Content',
+          type: 'Text',
+        },
+        delete: () => {
+          pending.push(() => {
+            ;(slideRef as { deleted?: boolean }).deleted = true
+            const at = state.slides.indexOf(slideRef)
+            if (at >= 0) state.slides.splice(at, 1)
+          })
+        },
+      }
+    }
+
+    const slidesCollection = {
+      load: () => undefined,
+      get items() {
+        return liveSlides().map(slideProxy)
+      },
+      getCount: () => ({ value: liveSlides().length }),
+      getItemAt: (index: number) => slideProxy(liveSlides()[index]),
+      add: (options?: { layoutId?: string }) => {
+        state.addSlideCalls++
+        pending.push(() => {
+          state.slides.push({
+            id: `slide-${state.nextSlideId++}`,
+            shapes: shapesForLayout(options?.layoutId),
+          })
+        })
+      },
+      exportAsBase64Presentation: (values: Array<string | { id: string }>) => {
+        state.exportedSlides++
+        const id = typeof values[0] === 'string' ? values[0] : values[0]?.id
+        return { value: `EXPORTED:${id ?? 'unknown'}` }
+      },
+    }
+
+    const presentation = {
+      slides: slidesCollection,
+      slideMasters: {
+        load: () => undefined,
+        get items() {
+          return [
+            {
+              load: () => undefined,
+              layouts: {
+                load: () => undefined,
+                get items() {
+                  return layouts.map((l) => ({ ...l, load: () => undefined }))
+                },
+              },
+            },
+          ]
+        },
+      },
+      getSelectedTextRangeOrNullObject: () => {
+        const text = state.selectionText
+        const record: MockPptRangeRecord = { text, font: {} }
+        state.ranges.push(record)
+        const range = makeRangeProxy(record, null)
+        range.isNullObject = !text.trim()
+        return range
+      },
+      getSelectedSlides: () => ({
+        load: () => undefined,
+        get items() {
+          const current = liveSlides()[state.selectionSlide] ?? liveSlides()[0]
+          return current ? [slideProxy(current)] : []
+        },
+      }),
+      insertSlidesFromBase64: (base64: string, options?: { targetSlideId?: string }) => {
+        state.insertedBase64.push(base64)
+        pending.push(() => {
+          const at = state.slides.findIndex((s) => s.id === options?.targetSlideId)
+          const source = at >= 0 ? state.slides[at] : state.slides[state.slides.length - 1]
+          if (!source) return
+          const clone: MockPptSlide = {
+            id: `slide-${state.nextSlideId++}`,
+            shapes: source.shapes.map((s) => ({
+              ...s,
+              id: `shape-${state.nextId++}`,
+              table: s.table
+                ? { ...s.table, values: s.table.values.map((r) => [...r]) }
+                : undefined,
+              font: { ...s.font },
+            })),
+          }
+          state.slides.splice(at + 1, 0, clone)
+        })
+      },
+    }
+
+    const context = {
+      presentation,
+      sync: async () => {
+        for (const op of pending.splice(0)) op()
+      },
+    }
+    try {
+      return await cb(context)
+    } finally {
+      for (const op of pending.splice(0)) op()
+    }
+  }
+
+  ;(globalThis as Record<string, unknown>).PowerPoint = { run }
+  ;(globalThis as Record<string, unknown>).Office = {
+    context: {
+      requirements: {
+        isSetSupported: (name: string, version?: string) =>
+          name === 'PowerPointApi' && versionAtLeast(state.requirementVersion, version ?? '1.0'),
+      },
+      document: {
+        getSelectedDataAsync: (_coercion: string, callback: (result: unknown) => void) =>
+          callback({ status: 'succeeded', value: state.selectionText }),
+      },
+      officeTheme: { bodyBackgroundColor: '#FFFFFF' },
+    },
+    CoercionType: { Text: 'text' },
+    AsyncResultStatus: { Succeeded: 'succeeded' },
+  }
+
+  return state
 }

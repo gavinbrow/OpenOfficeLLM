@@ -1146,7 +1146,7 @@ export async function startServer(
     const m = writeManifest({ port })
     if (m.changed) {
       logger.info({
-        msg: 'manifest regenerated; restart Word or Excel to pick it up',
+        msg: 'manifest regenerated; restart Word, Excel or PowerPoint to pick it up',
         path: m.path,
       })
     }

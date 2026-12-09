@@ -5,7 +5,7 @@
 >
 > This file lists **remaining work only**. Completed tasks are removed; the
 > history lives in git. Phases 0–5 are implemented and verified end to end
-> (Word and Excel, the Chrome extension, skills, MCP, opencode import). The
+> (Word, Excel, PowerPoint, the Chrome extension, skills, MCP, opencode import). The
 > installer (Phase 6) is built and produces a working `.exe`; what is left is
 > preflight checks, release hardening, and a handful of polish items.
 
@@ -144,6 +144,30 @@ Run the full script on a clean VM:
 
 ---
 
+## PowerPoint — shipped in 0.2.0, remaining gaps
+
+PowerPoint left the deferred list in 0.2.0. The adapter, tool pack, UI and docs
+share the same architecture as Word and Excel; what remains is verification and
+the parts Office.js has no API for.
+
+- [ ] **P7.32** Live smoke in PowerPoint on macOS: sideload the manifest, read a
+      real deck (selection / current slide / whole deck), propose a rewrite,
+      Direct apply, one Ctrl+Z, Agentic run, "Revert run"
+- [~] **Snapshot fidelity** — PowerPoint exposes no OOXML, so `snapshot` /
+  `restore` capture slide text plus shape geometry/formatting and restore
+  best-effort [ADR-005](DECISIONS.md). It cannot bring back something the
+  API cannot read (animations, transitions, layout/master changes); the
+  README says so instead of implying a full document undo.
+- [ ] **P7.33** Windows smoke pass for the PowerPoint host (the wef registration
+      is already host-agnostic, but it has only been exercised on this Mac)
+
+**Impossible with Office.js — will not be implemented** (documented, never
+faked): speaker notes (office-js#3269), slide reordering (no move API;
+export/delete/reinsert is destructive), animations and transitions,
+master/layout editing, and PowerPoint comments.
+
+---
+
 ## CI
 
 - [ ] **P7.31** Add `format:check` and a build step to
@@ -157,7 +181,6 @@ Run the full script on a clean VM:
 | ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------- |
 | Developer ID signing     | Apple's sibling of Authenticode: ~$99/yr, clears Gatekeeper; pair with notarization for the DMG                                        |
 | Keychain-backed secrets  | macOS currently uses the AES-256-GCM fallback; `security`-backed key storage would match DPAPI strength                                |
-| PowerPoint               | Weakest Office.js surface of the three                                                                                                 |
 | Outlook                  | Most aggressive localhost blocking reported ([#6426](https://github.com/OfficeDev/office-js/issues/6426)); needs its own investigation |
 | Office on the web        | Requires a hosted build and cloud-only models                                                                                          |
 | Authenticode signing     | ~$100–400/yr; EV clears SmartScreen immediately                                                                                        |
