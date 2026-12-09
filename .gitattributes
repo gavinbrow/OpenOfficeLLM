@@ -1,7 +1,10 @@
-# Normalize line endings: the repo stores LF, checkouts use the platform
-# default. Prettier enforces `endOfLine: lf` so this matches what the tools
-# already expect.
-* text=auto
+# Normalize line endings: the repo stores LF and every checkout gets LF too,
+# whatever the platform's git defaults are. GitHub's Windows runners default
+# to core.autocrlf=true, which would otherwise hand Prettier (`endOfLine: lf`)
+# a tree full of CRLF and fail `npm run format:check`. LF everywhere is also
+# what keeps shell scripts runnable: a CRLF shebang is "/bin/sh\r", which
+# macOS reports as "bad interpreter: no such file".
+* text=auto eol=lf
 
 # Binary files — never normalize, never diff as text.
 *.png binary
@@ -11,7 +14,3 @@
 *.pfx binary
 *.key binary
 *.crt binary
-
-# Shell scripts must keep LF even on Windows checkouts: a CRLF shebang is
-# "/bin/sh", which macOS reports as "bad interpreter: no such file".
-*.sh text eol=lf
