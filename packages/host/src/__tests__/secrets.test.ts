@@ -59,6 +59,15 @@ function withTempSecrets<T>(fn: () => T | Promise<T>): T | Promise<T> {
   }
 }
 
+/** Asserts a file is owner-only (0600). POSIX only: Windows has no permission
+ *  bits — fs.chmod there does no more than toggle the read-only flag and stat
+ *  reports 0o666 — so on win32 the file's protection is the user profile's
+ *  ACL and there is nothing to check. */
+function expectOwnerOnly(filePath: string): void {
+  if (process.platform === 'win32') return
+  expect(fs.statSync(filePath).mode & 0o777).toBe(0o600)
+}
+
 describe('secrets', () => {
   beforeEach(() => {
     fs.rmSync(TMP_DIR, { recursive: true, force: true })
@@ -215,7 +224,7 @@ describe('secret deletion tombstones', () => {
       // On disk, 0600, beside the secrets store — not in memory only.
       const tombstonePath = path.join(path.dirname(resolveSecretsPath()), 'secrets.deleted.json')
       expect(fs.existsSync(tombstonePath)).toBe(true)
-      expect(fs.statSync(tombstonePath).mode & 0o777).toBe(0o600)
+      expectOwnerOnly(tombstonePath)
     })
   })
 
@@ -260,7 +269,7 @@ describe('fallback encryption key persistence', () => {
 
       const keyPath = path.join(path.dirname(storePath), 'secrets.key')
       expect(fs.existsSync(keyPath)).toBe(true)
-      expect(fs.statSync(keyPath).mode & 0o777).toBe(0o600)
+      expectOwnerOnly(keyPath)
 
       // A DHCP/Bonjour rename changes os.hostname(); decryption must not care.
       const spy = vi.spyOn(os, 'hostname').mockReturnValue('Renamed-Mac-2')

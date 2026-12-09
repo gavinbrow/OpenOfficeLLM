@@ -73,14 +73,24 @@ afterEach(() => {
 })
 
 describe('leaf certificate renewal', () => {
-  it('writes the renewed private key owner-only', () => {
+  it('renews a leaf inside the renewal window', () => {
+    writeExistingMaterial()
+    const material = loadCertMaterial()
+    expect(material.renewed).toBe(true)
+    expect(material.leafKeyPem).toContain('PRIVATE KEY')
+  })
+
+  // Windows has no POSIX permission bits: fs.chmod there does no more than
+  // toggle the read-only flag and stat reports 0o666. Owner-only is a POSIX
+  // guarantee, so it is not asserted on win32, where the key's protection is
+  // the user profile's ACL.
+  it.skipIf(process.platform === 'win32')('writes the renewed private key owner-only', () => {
     writeExistingMaterial()
     const keyPath = path.join(resolveCertDir(), 'server.key')
     expect(fs.statSync(keyPath).mode & 0o777).toBe(0o644)
 
     const material = loadCertMaterial()
     expect(material.renewed).toBe(true)
-    expect(material.leafKeyPem).toContain('PRIVATE KEY')
     expect(fs.statSync(keyPath).mode & 0o777).toBe(0o600)
   })
 })
