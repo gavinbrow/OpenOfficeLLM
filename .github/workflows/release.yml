@@ -94,6 +94,25 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          body: |
+            ## Upgrading from 0.1.x — read this first
+
+            The in-app updater in 0.1.x is the broken one this release fixes
+            (launchd respawn race on macOS, locked-file swap on Windows), so
+            it cannot be trusted to deliver 0.2.0. For this one hop, install
+            manually:
+
+            - **macOS:** run `scripts/install-macos.sh` from a checkout, or
+              download the DMG below and replace the app. The script stops the
+              LaunchAgent before swapping, so the new version actually runs.
+            - **Windows:** run the Setup installer below.
+
+            After 0.2.0 is installed, in-app updates work normally.
+
+            **Highlights:** full PowerPoint support (read/propose/direct/agentic,
+            slides, shapes, tables, formatting, reordering, slide size), a real
+            "Revert run" safety net for Word/Excel/PowerPoint, and 31 bug fixes
+            across the update pipeline, security, edit safety, and chat loop.
           # Published, not draft: releases/latest ignores drafts, which is what
           # both the in-app updater and scripts/install-macos.sh read.
           draft: false
