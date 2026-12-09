@@ -23,3 +23,16 @@ describe('migrateStepCap', () => {
     expect(migrateStepCap(Number.NaN)).toBe(30)
   })
 })
+
+describe('per-host settings records', () => {
+  it('cover PowerPoint with the documented defaults', () => {
+    expect(DEFAULT_SETTINGS.defaultMode.powerpoint).toBe('propose')
+    expect(DEFAULT_SETTINGS.defaultContext.powerpoint).toBe('slide')
+  })
+
+  it('have an entry for every host kind', () => {
+    const hosts = ['word', 'excel', 'powerpoint', 'browser']
+    expect(Object.keys(DEFAULT_SETTINGS.defaultMode).sort()).toEqual(hosts.sort())
+    expect(Object.keys(DEFAULT_SETTINGS.defaultContext).sort()).toEqual(hosts.sort())
+  })
+})

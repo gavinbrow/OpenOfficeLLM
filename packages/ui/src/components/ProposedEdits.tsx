@@ -6,8 +6,9 @@
 
 import type { Edit, TextFormatting } from '@openofficellm/shared'
 import { useProposalStore } from '../store/proposalStore'
+import { useChatStore } from '../store/chatStore'
 import { shell } from '../host/bridge'
-import { CheckIcon, CloseIcon } from './icons'
+import { CheckIcon, CloseIcon, RetryIcon } from './icons'
 
 /** Formatting in the user's terms, via the shell's own vocabulary when it has
  *  one. Word turns `{ styleBuiltIn: 'Heading1' }` into "Heading 1"; a shell
@@ -89,88 +90,127 @@ export function ProposedEdits() {
   const discard = useProposalStore((s) => s.discard)
   const discardAll = useProposalStore((s) => s.discardAll)
   const clearResult = useProposalStore((s) => s.clearResult)
+  const hasRevert = useChatStore((s) => s.runSnapshot?.changed === true)
 
   if (proposals.length === 0) {
-    if (!lastResult) return null
+    if (!lastResult && !hasRevert) return null
     return (
-      <div
-        className={`mx-2 mb-1.5 flex items-center gap-2 rounded-lg border px-2 py-1.5 text-xs ${
-          lastResult.ok
-            ? 'border-ok/40 bg-ok/10 text-ok'
-            : 'border-danger/40 bg-danger/10 text-danger'
-        }`}
-        role="status"
-      >
-        <span className="flex-1">{lastResult.message}</span>
-        <button className="icon-btn h-5 w-5" onClick={clearResult} aria-label="Dismiss">
-          <CloseIcon size={11} />
-        </button>
-      </div>
+      <>
+        {lastResult && (
+          <div
+            className={`mx-2 mb-1.5 flex items-center gap-2 rounded-lg border px-2 py-1.5 text-xs ${
+              lastResult.ok
+                ? 'border-ok/40 bg-ok/10 text-ok'
+                : 'border-danger/40 bg-danger/10 text-danger'
+            }`}
+            role="status"
+          >
+            <span className="flex-1">{lastResult.message}</span>
+            <button className="icon-btn h-5 w-5" onClick={clearResult} aria-label="Dismiss">
+              <CloseIcon size={11} />
+            </button>
+          </div>
+        )}
+        <RevertRun />
+      </>
     )
   }
 
   return (
-    <section
-      className="mx-2 mb-1.5 rounded-xl2 border border-accent-line bg-accent-soft"
-      aria-label="Proposed changes"
-    >
-      <header className="flex items-center justify-between px-2.5 py-1.5">
-        <span className="text-xs font-semibold">
-          {proposals.length} proposed change{proposals.length === 1 ? '' : 's'}
-        </span>
-        <span className="text-[0.68rem] text-muted">Nothing applied yet</span>
-      </header>
+    <>
+      <section
+        className="mx-2 mb-1.5 rounded-xl2 border border-accent-line bg-accent-soft"
+        aria-label="Proposed changes"
+      >
+        <header className="flex items-center justify-between px-2.5 py-1.5">
+          <span className="text-xs font-semibold">
+            {proposals.length} proposed change{proposals.length === 1 ? '' : 's'}
+          </span>
+          <span className="text-[0.68rem] text-muted">Nothing applied yet</span>
+        </header>
 
-      <ul className="max-h-[min(13rem,32vh)] overflow-y-auto px-2 pb-1">
-        {proposals.map((p) => (
-          <li key={p.id} className="mb-1.5 rounded-lg border border-surface-border bg-surface p-2">
-            <div className="flex items-start justify-between gap-2">
-              <span className="text-xs font-medium">{p.description}</span>
-              <div className="flex shrink-0 gap-0.5">
-                <button
-                  className="icon-btn h-5 w-5 text-ok hover:bg-ok/10"
-                  onClick={() => void applyOne(p.id)}
-                  disabled={applying}
-                  aria-label={`Apply: ${p.description}`}
-                  title="Apply this change"
-                >
-                  <CheckIcon size={12} />
-                </button>
-                <button
-                  className="icon-btn h-5 w-5 text-danger hover:bg-danger/10"
-                  onClick={() => discard(p.id)}
-                  disabled={applying}
-                  aria-label={`Discard: ${p.description}`}
-                  title="Discard this change"
-                >
-                  <CloseIcon size={12} />
-                </button>
+        <ul className="max-h-[min(13rem,32vh)] overflow-y-auto px-2 pb-1">
+          {proposals.map((p) => (
+            <li
+              key={p.id}
+              className="mb-1.5 rounded-lg border border-surface-border bg-surface p-2"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <span className="text-xs font-medium">{p.description}</span>
+                <div className="flex shrink-0 gap-0.5">
+                  <button
+                    className="icon-btn h-5 w-5 text-ok hover:bg-ok/10"
+                    onClick={() => void applyOne(p.id)}
+                    disabled={applying}
+                    aria-label={`Apply: ${p.description}`}
+                    title="Apply this change"
+                  >
+                    <CheckIcon size={12} />
+                  </button>
+                  <button
+                    className="icon-btn h-5 w-5 text-danger hover:bg-danger/10"
+                    onClick={() => discard(p.id)}
+                    disabled={applying}
+                    aria-label={`Discard: ${p.description}`}
+                    title="Discard this change"
+                  >
+                    <CloseIcon size={12} />
+                  </button>
+                </div>
               </div>
-            </div>
-            <pre className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-[0.72rem] leading-snug text-muted">
-              {previewOf(p.edit).slice(0, 600)}
-            </pre>
-          </li>
-        ))}
-      </ul>
+              <pre className="mt-1 max-h-24 overflow-y-auto whitespace-pre-wrap break-words text-[0.72rem] leading-snug text-muted">
+                {previewOf(p.edit).slice(0, 600)}
+              </pre>
+            </li>
+          ))}
+        </ul>
 
-      <footer className="flex justify-end gap-2 border-t border-accent-line px-2.5 py-1.5">
-        <button
-          className="btn btn-ghost px-2.5 py-1 text-xs"
-          onClick={discardAll}
-          disabled={applying}
-        >
-          Discard all
-        </button>
-        <button
-          className="btn btn-primary px-2.5 py-1 text-xs"
-          onClick={() => void applyAll()}
-          disabled={applying}
-        >
-          {/* One batch, one undo record — see proposalStore.applyAll. */}
-          {applying ? 'Applying…' : `Apply all (${proposals.length})`}
-        </button>
-      </footer>
-    </section>
+        <footer className="flex justify-end gap-2 border-t border-accent-line px-2.5 py-1.5">
+          <button
+            className="btn btn-ghost px-2.5 py-1 text-xs"
+            onClick={discardAll}
+            disabled={applying}
+          >
+            Discard all
+          </button>
+          <button
+            className="btn btn-primary px-2.5 py-1 text-xs"
+            onClick={() => void applyAll()}
+            disabled={applying}
+          >
+            {/* One batch, one undo record — see proposalStore.applyAll. */}
+            {applying ? 'Applying…' : `Apply all (${proposals.length})`}
+          </button>
+        </footer>
+      </section>
+      <RevertRun />
+    </>
+  )
+}
+
+/** One-click undo for the last run that changed the document.
+ *
+ *  The snapshot is captured before the run (or before accepting proposals) and
+ *  kept until it is used, a new turn supersedes it, or the chat changes. Hidden
+ *  while a new turn is streaming: restoring under a model that is still calling
+ *  tools would race its edits. */
+function RevertRun() {
+  const changed = useChatStore((s) => s.runSnapshot?.changed === true)
+  const streaming = useChatStore((s) => s.streaming)
+  const revertRun = useChatStore((s) => s.revertRun)
+  if (!changed) return null
+  return (
+    <div className="mx-2 mb-1.5 flex items-center gap-2 rounded-lg border border-surface-border bg-surface-muted px-2 py-1.5 text-xs">
+      <span className="flex-1 text-muted">This run changed the document.</span>
+      <button
+        className="btn btn-ghost px-2.5 py-1 text-xs"
+        onClick={() => void revertRun()}
+        disabled={streaming}
+        aria-label="Revert last run"
+        title="Undo everything the last run changed in one step"
+      >
+        <RetryIcon size={12} /> Revert run
+      </button>
+    </div>
   )
 }

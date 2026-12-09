@@ -57,6 +57,10 @@ function makeExcel(): void {
   fs.mkdirSync(wefPathFor('com.microsoft.Excel'), { recursive: true })
 }
 
+function makePowerPoint(): void {
+  fs.mkdirSync(wefPathFor('com.microsoft.Powerpoint'), { recursive: true })
+}
+
 function makePlist(command: string): void {
   fs.mkdirSync(path.dirname(launchAgentPlistPath(HOME)), { recursive: true })
   fs.writeFileSync(
@@ -116,28 +120,46 @@ afterAll(() => {
 })
 
 describe('darwin wef registration', () => {
-  it('wefDirs points at both Office app sideload folders', () => {
+  it('wefDirs points at every Office app sideload folder', () => {
     const dirs = wefDirs(HOME)
     expect(Object.keys(dirs)).toEqual([
       wefPathFor('com.microsoft.Word'),
       wefPathFor('com.microsoft.Excel'),
+      wefPathFor('com.microsoft.Powerpoint'),
     ])
     for (const k of Object.keys(dirs)) {
       expect(dirs[k]).toBe(k)
     }
   })
 
-  it('registers into both apps and reports changed', async () => {
+  it('registers into every installed app and reports changed', async () => {
     makeWord()
     makeExcel()
+    makePowerPoint()
     const manifest = writeManifestSource()
     const result = await registerAddinDarwin(manifest)
     expect(result.changed).toBe(true)
-    for (const app of ['com.microsoft.Word', 'com.microsoft.Excel']) {
+    for (const app of ['com.microsoft.Word', 'com.microsoft.Excel', 'com.microsoft.Powerpoint']) {
       const target = path.join(wefPathFor(app), 'openofficellm.xml')
       expect(fs.existsSync(target)).toBe(true)
       expect(fs.readFileSync(target, 'utf8')).toBe('<OfficeApp/>')
     }
+  })
+
+  it('registers into PowerPoint alone when only it is installed', async () => {
+    makePowerPoint()
+    const manifest = writeManifestSource()
+    const result = await registerAddinDarwin(manifest)
+    expect(result.changed).toBe(true)
+    expect(
+      fs.existsSync(path.join(wefPathFor('com.microsoft.Powerpoint'), 'openofficellm.xml')),
+    ).toBe(true)
+    expect(fs.existsSync(path.join(wefPathFor('com.microsoft.Word'), 'openofficellm.xml'))).toBe(
+      false,
+    )
+    expect(fs.existsSync(path.join(wefPathFor('com.microsoft.Excel'), 'openofficellm.xml'))).toBe(
+      false,
+    )
   })
 
   it('second register is a no-op', async () => {
@@ -164,9 +186,9 @@ describe('darwin wef registration', () => {
     ).toBe('<OfficeApp/>')
   })
 
-  it('throws when neither Word nor Excel is installed', async () => {
+  it('throws when none of Word, Excel or PowerPoint is installed', async () => {
     const manifest = writeManifestSource()
-    await expect(registerAddinDarwin(manifest)).rejects.toThrow(/Neither Word nor Excel/)
+    await expect(registerAddinDarwin(manifest)).rejects.toThrow(/None of Word, Excel or PowerPoint/)
   })
 
   it('logs a warning and registers into the installed app when only one is present', async () => {
@@ -240,6 +262,15 @@ describe('darwin wef registration', () => {
     expect(Object.keys(wefDirs())).toEqual([
       path.join(HOME, 'Library', 'Containers', 'com.microsoft.Word', 'Data', 'Documents', 'wef'),
       path.join(HOME, 'Library', 'Containers', 'com.microsoft.Excel', 'Data', 'Documents', 'wef'),
+      path.join(
+        HOME,
+        'Library',
+        'Containers',
+        'com.microsoft.Powerpoint',
+        'Data',
+        'Documents',
+        'wef',
+      ),
     ])
   })
 })

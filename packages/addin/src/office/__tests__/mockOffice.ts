@@ -486,10 +486,127 @@ export interface ExcelSheetState {
   formulas: unknown[][]
   /** Records writes so tests can assert. */
   writes: Array<{ address: string; kind: 'values' | 'formulas'; payload: unknown }>
+  /** Every worksheet in this mock workbook, including this one. Set by
+   *  installExcelMock so a test can drive a multi-sheet restore. */
+  sheets?: ExcelSheetState[]
+}
+
+/** One worksheet passed to `installExcelMock({ sheets: [...] })`. */
+export interface MockSheetSpec {
+  name: string
+  values: unknown[][]
+  formulas?: unknown[][]
+}
+
+function isBlankCell(v: unknown): boolean {
+  return v === null || v === undefined || v === ''
+}
+
+function gridWidth(grid: unknown[][]): number {
+  let width = 0
+  for (const row of grid) width = Math.max(width, row.length)
+  return width
+}
+
+function ensureSize(grid: unknown[][], rows: number, columns: number): void {
+  while (grid.length < rows) grid.push([])
+  for (let r = 0; r < rows; r++) {
+    while (grid[r].length < columns) grid[r].push('')
+  }
+}
+
+function gridView(
+  grid: unknown[][],
+  originRow: number,
+  originCol: number,
+  rowIndex: number,
+  columnIndex: number,
+  rowCount: number,
+  columnCount: number,
+): unknown[][] {
+  return Array.from({ length: rowCount }, (_, r) =>
+    Array.from(
+      { length: columnCount },
+      (_, c) => grid[rowIndex + r - originRow]?.[columnIndex + c - originCol] ?? '',
+    ),
+  )
+}
+
+/** Drop blank trailing rows and columns so a cleared range reports the used
+ *  range a real sheet would (e.g. after a restore shrinks it back). */
+function trimTrailing(grid: unknown[][]): void {
+  while (grid.length > 0 && grid[grid.length - 1].every(isBlankCell)) grid.pop()
+  let width = gridWidth(grid)
+  while (width > 0 && grid.every((row) => isBlankCell(row[width - 1]))) {
+    for (const row of grid) row.length = Math.min(row.length, width - 1)
+    width--
+  }
+}
+
+function writeRegion(
+  sheet: ExcelSheetState,
+  originRow: number,
+  originCol: number,
+  rowIndex: number,
+  columnIndex: number,
+  payload: unknown[][],
+  kind: 'values' | 'formulas',
+): void {
+  const rows = payload.length
+  const columns = payload[0]?.length ?? 0
+  const grid = kind === 'values' ? sheet.values : sheet.formulas
+  // Ranges are addressed in sheet coordinates; the mock stores the used range
+  // from its own origin (non-zero only in the offset-range test).
+  const storeRow = rowIndex - originRow
+  const storeCol = columnIndex - originCol
+  if (storeRow < 0 || storeCol < 0) return
+  ensureSize(grid, storeRow + rows, storeCol + columns)
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < columns; c++) {
+      grid[storeRow + r][storeCol + c] = payload[r][c] ?? ''
+    }
+  }
+  if (kind === 'formulas') {
+    // Excel recalculates formula cells, which the mock cannot do. Mirror the
+    // literal cells (formulas grid carries their value) back into `values` so
+    // restored values read correctly for everything that is not a formula.
+    ensureSize(sheet.values, storeRow + rows, storeCol + columns)
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < columns; c++) {
+        const v = payload[r][c]
+        if (!(typeof v === 'string' && v.startsWith('='))) {
+          sheet.values[storeRow + r][storeCol + c] = v ?? ''
+        }
+      }
+    }
+  }
+}
+
+function clearRegion(
+  sheet: ExcelSheetState,
+  originRow: number,
+  originCol: number,
+  rowIndex: number,
+  columnIndex: number,
+  rowCount: number,
+  columnCount: number,
+): void {
+  const storeRow = rowIndex - originRow
+  const storeCol = columnIndex - originCol
+  if (storeRow < 0 || storeCol < 0) return
+  for (const grid of [sheet.values, sheet.formulas]) {
+    ensureSize(grid, storeRow + rowCount, storeCol + columnCount)
+    for (let r = 0; r < rowCount; r++) {
+      for (let c = 0; c < columnCount; c++) grid[storeRow + r][storeCol + c] = ''
+    }
+    trimTrailing(grid)
+  }
 }
 
 export function installExcelMock(
-  initial: Partial<ExcelSheetState> & {
+  initial: Omit<Partial<ExcelSheetState>, 'sheets'> & {
+    /** Multiple worksheets, with `name` selecting the active one. */
+    sheets?: MockSheetSpec[]
     selectedAddress?: string
     selectedSize?: [number, number]
     /** Zero-based sheet origin of the used range (default A1). */
@@ -497,12 +614,25 @@ export function installExcelMock(
     usedRangeColumnIndex?: number
   } = {},
 ): ExcelSheetState {
-  const state: ExcelSheetState = {
+  const primary: ExcelSheetState = {
     name: initial.name ?? 'Sheet1',
-    values: initial.values ?? [],
-    formulas: initial.formulas ?? [],
+    // Copy the grids: mock writes mutate them, and test fixtures reuse row
+    // arrays across cases (`sheet()` returns the module-level HEADER/ROWS).
+    values: (initial.values ?? []).map((row) => [...row]),
+    formulas: (initial.formulas ?? initial.values ?? []).map((row) => [...row]),
     writes: [],
   }
+  const sheets: ExcelSheetState[] = initial.sheets
+    ? initial.sheets.map((s) => ({
+        name: s.name,
+        values: s.values.map((row) => [...row]),
+        formulas: (s.formulas ?? s.values).map((row) => [...row]),
+        writes: [],
+      }))
+    : [primary]
+  const active = sheets.find((s) => s.name === primary.name) ?? sheets[0] ?? primary
+  for (const s of sheets) s.sheets = sheets
+
   const selectedSize = initial.selectedSize ?? [1, 1]
   const usedRow = initial.usedRangeRowIndex ?? 0
   const usedCol = initial.usedRangeColumnIndex ?? 0
@@ -529,14 +659,15 @@ export function installExcelMock(
   }
 
   function makeRange(
-    address: string,
-    values: unknown[][],
-    formulas: unknown[][],
-    rowIndex = 0,
-    columnIndex = 0,
+    sheet: ExcelSheetState,
+    rowIndex: number,
+    columnIndex: number,
+    rowCount: number,
+    columnCount: number,
+    address = rangeAddress(rowIndex, columnIndex, rowCount, columnCount),
+    originRow = usedRow,
+    originCol = usedCol,
   ) {
-    const rowCount = values.length
-    const columnCount = values[0]?.length ?? 0
     return {
       address,
       rowCount,
@@ -545,73 +676,111 @@ export function installExcelMock(
       columnIndex,
       load: () => undefined,
       get values() {
-        return values
-      },
-      set values(v: unknown[][]) {
-        state.writes.push({ address, kind: 'values', payload: v })
-      },
-      get formulas() {
-        return formulas
-      },
-      set formulas(v: unknown[][]) {
-        state.writes.push({ address, kind: 'formulas', payload: v })
-      },
-      set numberFormat(v: unknown) {
-        state.writes.push({ address, kind: 'values', payload: v })
-      },
-      format: { font: {}, fill: {} },
-      getRow: (i: number) =>
-        makeRange(
-          rangeAddress(rowIndex + i, columnIndex, rowCount - i, columnCount),
-          values.slice(i),
-          formulas.slice(i),
-          rowIndex + i,
-          columnIndex,
-        ),
-      getResizedRange: (rows: number) =>
-        makeRange(
-          rangeAddress(rowIndex, columnIndex, rows + 1, columnCount),
-          values.slice(0, rows + 1),
-          formulas.slice(0, rows + 1),
+        return gridView(
+          sheet.values,
+          originRow,
+          originCol,
           rowIndex,
           columnIndex,
+          rowCount,
+          columnCount,
+        )
+      },
+      set values(v: unknown[][]) {
+        sheet.writes.push({ address, kind: 'values', payload: v })
+        writeRegion(sheet, originRow, originCol, rowIndex, columnIndex, v, 'values')
+      },
+      get formulas() {
+        return gridView(
+          sheet.formulas,
+          originRow,
+          originCol,
+          rowIndex,
+          columnIndex,
+          rowCount,
+          columnCount,
+        )
+      },
+      set formulas(v: unknown[][]) {
+        sheet.writes.push({ address, kind: 'formulas', payload: v })
+        writeRegion(sheet, originRow, originCol, rowIndex, columnIndex, v, 'formulas')
+      },
+      set numberFormat(v: unknown) {
+        sheet.writes.push({ address, kind: 'values', payload: v })
+      },
+      format: { font: {}, fill: {} },
+      clear: () => {
+        sheet.writes.push({ address, kind: 'values', payload: null })
+        clearRegion(sheet, originRow, originCol, rowIndex, columnIndex, rowCount, columnCount)
+      },
+      getRow: (i: number) =>
+        makeRange(
+          sheet,
+          rowIndex + i,
+          columnIndex,
+          Math.max(0, rowCount - i),
+          columnCount,
+          undefined,
+          originRow,
+          originCol,
+        ),
+      getResizedRange: (rowDelta: number, columnDelta = 0) =>
+        makeRange(
+          sheet,
+          rowIndex,
+          columnIndex,
+          Math.max(0, rowCount + rowDelta),
+          Math.max(0, columnCount + columnDelta),
+          undefined,
+          originRow,
+          originCol,
         ),
     }
   }
 
-  async function run<T>(cb: (context: unknown) => Promise<T>): Promise<T> {
-    const sheet = {
-      name: state.name,
+  function sheetProxy(sheet: ExcelSheetState) {
+    return {
+      get name() {
+        return sheet.name
+      },
       load: () => undefined,
       getUsedRange: () =>
-        makeRange(
-          rangeAddress(usedRow, usedCol, state.values.length, state.values[0]?.length ?? 0),
-          state.values,
-          state.formulas,
-          usedRow,
-          usedCol,
-        ),
+        makeRange(sheet, usedRow, usedCol, sheet.values.length, gridWidth(sheet.values)),
       getRange: (addr: string) => {
         // A cell being read for the clobber check must report its own formula.
-        const existing = lookupFormula(state, addr)
-        const at = parseAddr(addr) ?? { row: 0, col: 0 }
-        return makeRange(addr, [[lookupValue(state, addr)]], [[existing]], at.row, at.col)
+        const r = parseRange(addr) ?? { row: 0, col: 0, rows: 1, cols: 1 }
+        return makeRange(sheet, r.row, r.col, r.rows, r.cols, addr)
       },
     }
+  }
+
+  async function run<T>(cb: (context: unknown) => Promise<T>): Promise<T> {
     const context = {
       workbook: {
         worksheets: {
           load: () => undefined,
-          items: [{ name: state.name }],
-          getActiveWorksheet: () => sheet,
-          getItem: () => sheet,
+          get items() {
+            return sheets.map(sheetProxy)
+          },
+          getActiveWorksheet: () => sheetProxy(active),
+          getItem: (name: string) => {
+            const found = sheets.find((s) => s.name === name)
+            if (!found) throw new Error(`ItemNotFound: ${name}`)
+            return sheetProxy(found)
+          },
         },
-        getSelectedRange: () =>
-          makeRange(
-            initial.selectedAddress ?? 'A1',
-            state.values.slice(0, selectedSize[0]),
-            state.formulas.slice(0, selectedSize[0]),
-          ),
+        getSelectedRange: () => {
+          const addr = initial.selectedAddress ?? 'A1'
+          const r = parseRange(addr) ?? { row: 0, col: 0, rows: 1, cols: 1 }
+          return makeRange(
+            active,
+            r.row,
+            r.col,
+            initial.selectedSize?.[0] ?? r.rows,
+            initial.selectedSize?.[1] ?? r.cols,
+            addr,
+          )
+        },
       },
       sync: async () => undefined,
     }
@@ -619,7 +788,7 @@ export function installExcelMock(
   }
 
   ;(globalThis as Record<string, unknown>).Excel = { run }
-  return state
+  return active
 }
 
 function colIndex(letter: string): number {
@@ -634,16 +803,18 @@ function parseAddr(addr: string): { row: number; col: number } | null {
   return { row: Number(m[2]) - 1, col: colIndex(m[1]) }
 }
 
-function lookupFormula(state: ExcelSheetState, addr: string): unknown {
-  const p = parseAddr(addr)
-  if (!p) return ''
-  return state.formulas[p.row]?.[p.col] ?? ''
-}
-
-function lookupValue(state: ExcelSheetState, addr: string): unknown {
-  const p = parseAddr(addr)
-  if (!p) return ''
-  return state.values[p.row]?.[p.col] ?? ''
+function parseRange(addr: string): { row: number; col: number; rows: number; cols: number } | null {
+  const [start, end] = addr.split(':')
+  const from = parseAddr(start)
+  if (!from) return null
+  const to = end ? parseAddr(end) : from
+  if (!to) return null
+  return {
+    row: Math.min(from.row, to.row),
+    col: Math.min(from.col, to.col),
+    rows: Math.abs(to.row - from.row) + 1,
+    cols: Math.abs(to.col - from.col) + 1,
+  }
 }
 
 export function uninstallOfficeMocks(): void {

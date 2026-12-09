@@ -27,6 +27,7 @@ import { useContextStore } from './contextStore'
 import { useProposalStore } from './proposalStore'
 import { useUiStore } from './uiStore'
 import { getHost, getAdapter, getDocumentKey, settingsHost, shell } from '../host/bridge'
+import type { SnapshotPayload } from '../host/adapter'
 
 /** Flatten message content to a string. The pane only ever produces string
  *  content — image content blocks are created host-side — so this is a
@@ -52,6 +53,21 @@ export interface Conversation {
   docKey?: string
 }
 
+/** The pre-run document state kept so "Revert run" can undo a whole turn.
+ *
+ *  One snapshot is live at a time: a new direct/agentic turn replaces it, and
+ *  switching or deleting the chat clears it. Propose mode captures at the
+ *  moment its staged edits are applied instead, because nothing touches the
+ *  document while the model is proposing. */
+export interface RunSnapshot {
+  /** Conversation whose run (or proposal apply) made the change. */
+  conversationId: string
+  snapshot: SnapshotPayload
+  /** True once a write actually landed. A read-only run keeps its snapshot but
+   *  shows no revert affordance. */
+  changed: boolean
+}
+
 export interface ChatState {
   conversations: Conversation[]
   activeId: string | null
@@ -71,6 +87,8 @@ export interface ChatState {
   /** Set when a turn ran out of tool steps. A quiet transcript note rather than
    *  an error: nothing failed, the model simply had more to do. */
   stepLimit: number | null
+  /** Snapshot taken before the run that changed the document, if any. */
+  runSnapshot: RunSnapshot | null
 
   /** Point the pane at the document it is running in, restoring that
    *  document's most recent chat and leaving other documents' chats alone. */
@@ -79,6 +97,15 @@ export interface ChatState {
   selectChat: (id: string) => void
   renameChat: (id: string, title: string) => void
   deleteChat: (id: string) => void
+
+  /** Remember a snapshot (and optionally mark it as having changed the
+   *  document). Used by the propose-apply path, which captures after the turn. */
+  recordRunSnapshot: (snapshot: SnapshotPayload, conversationId: string, changed: boolean) => void
+  /** Mark the live snapshot as having produced edits. */
+  markRunChanged: (conversationId: string) => void
+  /** Restore the pre-run snapshot and report the outcome as a toast. */
+  revertRun: () => Promise<void>
+  clearRunSnapshot: () => void
 
   send: (
     text: string,
@@ -313,6 +340,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   lastError: null,
   reconnecting: null,
   stepLimit: null,
+  runSnapshot: null,
 
   adoptDocument: (docKey) => {
     const active = get().conversations.find((c) => c.id === get().activeId)
@@ -326,7 +354,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         .sort((a, b) => b.updatedAt - a.updatedAt)
       const activeId = mine[0]?.id ?? null
       savePersisted(ACTIVE_KEY, activeId)
-      return { activeId, lastError: null, stepLimit: null }
+      return { activeId, lastError: null, stepLimit: null, runSnapshot: null }
     })
     // Proposals were staged against the previous document/tab; they are not
     // applicable here.
@@ -346,15 +374,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => {
       const conversations = [conv, ...s.conversations]
       persistConversations(conversations, conv.id, true)
-      return { conversations, activeId: conv.id, lastError: null, stepLimit: null }
+      return {
+        conversations,
+        activeId: conv.id,
+        lastError: null,
+        stepLimit: null,
+        runSnapshot: null,
+      }
     })
     useProposalStore.getState().discardAll()
   },
 
   selectChat: (id) => {
-    if (id !== get().activeId) notifyCancel(abortActiveTurn(set, get))
+    const switching = id !== get().activeId
+    if (switching) notifyCancel(abortActiveTurn(set, get))
     savePersisted(ACTIVE_KEY, id)
-    set({ activeId: id, lastError: null, stepLimit: null })
+    set({
+      activeId: id,
+      lastError: null,
+      stepLimit: null,
+      // A snapshot belongs to the chat that produced it; showing its revert
+      // button in another chat would target a document state this chat never
+      // touched.
+      ...(switching ? { runSnapshot: null } : {}),
+    })
     useProposalStore.getState().discardAll()
   },
 
@@ -373,7 +416,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const conversations = s.conversations.filter((c) => c.id !== id)
       const activeId = s.activeId === id ? (conversations[0]?.id ?? null) : s.activeId
       persistConversations(conversations, activeId, true)
-      return { conversations, activeId }
+      // Deleting the chat that owns the live snapshot (or the active one, whose
+      // document state may now be reused by another chat) makes it stale.
+      const clearSnapshot = s.activeId === id || s.runSnapshot?.conversationId === id
+      return {
+        conversations,
+        activeId,
+        ...(clearSnapshot ? { runSnapshot: null } : {}),
+      }
     })
   },
 
@@ -565,6 +615,45 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   clearError: () => set({ lastError: null }),
 
+  recordRunSnapshot: (snapshot, conversationId, changed) =>
+    set({ runSnapshot: { conversationId, snapshot, changed } }),
+
+  markRunChanged: (conversationId) =>
+    set((s) =>
+      s.runSnapshot && s.runSnapshot.conversationId === conversationId
+        ? { runSnapshot: { ...s.runSnapshot, changed: true } }
+        : {},
+    ),
+
+  revertRun: async () => {
+    const run = get().runSnapshot
+    if (!run) return
+    const adapter = getAdapter()
+    if (!adapter?.restore) {
+      set({ runSnapshot: null })
+      useUiStore.getState().toast({
+        kind: 'error',
+        message: 'No document is open, so the last run cannot be reverted automatically.',
+      })
+      return
+    }
+    try {
+      await adapter.restore(run.snapshot)
+      set({ runSnapshot: null })
+      useUiStore.getState().toast({ kind: 'success', message: 'Reverted the last run.' })
+    } catch (e) {
+      // Clear either way: a snapshot that failed to restore (an oversized Word
+      // document, a sheet that no longer exists) will not work on a retry.
+      set({ runSnapshot: null })
+      useUiStore.getState().toast({
+        kind: 'error',
+        message: `Could not revert the last run: ${(e as Error).message ?? 'unknown error'}`,
+      })
+    }
+  },
+
+  clearRunSnapshot: () => set({ runSnapshot: null }),
+
   activeConversation: () => {
     const s = get()
     return s.conversations.find((c) => c.id === s.activeId) ?? null
@@ -625,6 +714,34 @@ function updateMessage(
 }
 
 /**
+ * Capture the document state before a direct/agentic run's first tool call.
+ *
+ * Propose mode is deliberately skipped: it only stages edits, so its snapshot
+ * is taken when the user applies them (see proposalStore). A failed snapshot
+ * must not stop the run — the model can still answer and edit; the user simply
+ * loses the one-click revert.
+ */
+async function captureRunSnapshot(
+  set: SetState,
+  conversationId: string,
+  myGeneration: number,
+): Promise<void> {
+  const adapter = getAdapter()
+  if (!adapter?.snapshot) {
+    if (streamGeneration === myGeneration) set({ runSnapshot: null })
+    return
+  }
+  try {
+    const snapshot = await adapter.snapshot()
+    if (streamGeneration !== myGeneration) return
+    set({ runSnapshot: { conversationId, snapshot, changed: false } })
+  } catch {
+    if (streamGeneration !== myGeneration) return
+    set({ runSnapshot: null })
+  }
+}
+
+/**
  * Run a turn to completion, including any rounds of tool calling.
  *
  * Each round appends its own assistant message, so the transcript reads as
@@ -639,6 +756,14 @@ async function runAgentLoop(set: SetState, get: GetState, opts: TurnOptions): Pr
   const agent = agentId ? settings.agents.find((a) => a.id === agentId && a.enabled) : undefined
   const effectiveMode = agent?.mode ?? mode
   const effectiveModel = agent?.model ?? model
+
+  // Snapshot before the first tool call, when the document is still exactly as
+  // the user left it. Propose mode does not touch the document during the turn,
+  // so it captures at apply time instead.
+  if (effectiveMode !== 'propose') {
+    await captureRunSnapshot(set, conversationId, myGeneration)
+    if (streamGeneration !== myGeneration) return
+  }
   // One cap for both modes. Propose mode still drives the same tool loop — a
   // formatting pass reads the document, makes several edits and re-reads to
   // check itself — so a separate, tighter budget there only ever abandoned the
@@ -704,6 +829,12 @@ async function runAgentLoop(set: SetState, get: GetState, opts: TurnOptions): Pr
         if (streamGeneration !== myGeneration) return
         set({ runningTool: call.name })
         const outcome = await executeToolCall(call, effectiveMode)
+        if (!outcome.isError && effectiveMode !== 'propose' && shell().isWriteTool(call.name)) {
+          // This write landed: the pre-run snapshot is now worth offering as
+          // "Revert run". Propose mode stages instead of writing, so it is
+          // excluded (its apply path records the snapshot itself).
+          get().markRunChanged(conversationId)
+        }
         const toolMsg: ChatMessage = {
           id: genId('tool'),
           role: 'tool',

@@ -169,6 +169,83 @@ const EXCEL: Skill[] = [
   }),
 ]
 
+const POWERPOINT: Skill[] = [
+  skill({
+    id: 'outline-deck',
+    name: 'Outline a deck',
+    description: 'Turn a topic or the current deck into a slide-by-slide outline.',
+    hosts: ['powerpoint'],
+    contextScope: 'presentation',
+    icon: '🗂️',
+    prompt: [
+      'Draft a slide-by-slide outline for this deck.',
+      'One idea per slide: give each a title and three to five short bullets, and',
+      'note the layout it should use (title slide, title and content, section',
+      'header, and so on). Keep the running order logical and cut anything that',
+      'does not earn its slide. Present the outline first; only create the slides',
+      'with the slide tools once the user has agreed to it.',
+    ].join(' '),
+  }),
+  skill({
+    id: 'rewrite-slide',
+    name: 'Rewrite slide',
+    description: 'Rewrite the current slide’s text in clearer, tighter language.',
+    hosts: ['powerpoint'],
+    contextScope: 'slide',
+    icon: '✒️',
+    prompt: [
+      'Rewrite the text on the current slide.',
+      'Preserve the meaning, the numbers, the names, and the slide’s role in the',
+      'argument. Keep bullets as bullets, keep them roughly the same length so the',
+      'slide does not overflow, and do not add claims the slide did not make.',
+      'Apply the rewrite with the edit tools; do not describe the changes unless asked.',
+    ].join(' '),
+  }),
+  skill({
+    id: 'tighten-bullets',
+    name: 'Tighten bullets',
+    description: 'Cut the current slide’s bullets down to their essentials.',
+    hosts: ['powerpoint'],
+    contextScope: 'slide',
+    icon: '✂️',
+    prompt: [
+      'Tighten the bullets on the current slide. Remove filler, hedging, and',
+      'repetition, and make the bullets grammatically parallel.',
+      'One idea per bullet. Keep every specific figure and name that carries',
+      'meaning, and do not merge bullets that make separate points.',
+    ].join(' '),
+  }),
+  skill({
+    id: 'summarize-deck',
+    name: 'Summarize deck',
+    description: 'Summarize what the deck argues, slide by slide.',
+    hosts: ['powerpoint'],
+    contextScope: 'presentation',
+    icon: '📋',
+    prompt: [
+      'Summarize this deck: its argument, how the slides build it, and where the',
+      'supporting evidence is thin. Work slide by slide for the detail, then give',
+      'the short version.',
+      'This is an explanation for the reader — do not modify the deck.',
+    ].join(' '),
+  }),
+  skill({
+    id: 'proofread-deck',
+    name: 'Proofread deck',
+    description: 'Fix grammar, spelling, and punctuation across the deck.',
+    hosts: ['powerpoint'],
+    contextScope: 'presentation',
+    icon: '✓',
+    prompt: [
+      'Proofread all of the deck’s slide text for grammar, spelling, and punctuation.',
+      'Fix only actual errors. Do not restyle, resequence, or “improve” correct text —',
+      'a proofread that rewrites is a rewrite, and the user did not ask for one.',
+      'Speaker notes are not available to you, so do not claim to have checked them.',
+      'If you find nothing wrong, say so rather than inventing a change.',
+    ].join(' '),
+  }),
+]
+
 export function builtinSkills(): Skill[] {
-  return [...WORD, ...EXCEL]
+  return [...WORD, ...EXCEL, ...POWERPOINT]
 }

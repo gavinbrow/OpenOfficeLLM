@@ -60,11 +60,11 @@ function xmlEscape(value: string): string {
 }
 
 /**
- * Ribbon markup for one host. Word and Excel need separate <Host> blocks that
- * differ only in xsi:type, but every id inside is shared so the two surfaces
- * stay identical.
+ * Ribbon markup for one host. Word, Excel and PowerPoint need separate <Host>
+ * blocks that differ only in xsi:type, but every id inside is shared so the
+ * surfaces stay identical.
  */
-function hostBlock(xsiType: 'Document' | 'Workbook'): string {
+function hostBlock(xsiType: 'Document' | 'Workbook' | 'Presentation'): string {
   return `      <Host xsi:type="${xsiType}">
         <DesktopFormFactor>
           <GetStarted>
@@ -138,7 +138,7 @@ export function renderManifest(opts: ManifestOptions): string {
   <ProviderName>OpenOfficeLLM</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="OpenOfficeLLM"/>
-  <Description DefaultValue="AI assistant for Word and Excel, with first-class local model support."/>
+  <Description DefaultValue="AI assistant for Word, Excel and PowerPoint, with first-class local model support."/>
   <IconUrl DefaultValue="${origin}/icon-32.png"/>
   <HighResolutionIconUrl DefaultValue="${origin}/icon-80.png"/>
   <SupportUrl DefaultValue="${origin}/index.html"/>
@@ -155,11 +155,12 @@ export function renderManifest(opts: ManifestOptions): string {
   <Hosts>
     <Host Name="Document"/>
     <Host Name="Workbook"/>
+    <Host Name="Presentation"/>
   </Hosts>
 
-  <!-- No top-level <Requirements>. One manifest covers both hosts, so
+  <!-- No top-level <Requirements>. One manifest covers every host, so
        demanding WordApi here would make Office refuse to load the add-in in
-       Excel (and vice versa). Capability checks belong in the pane at
+       Excel or PowerPoint (and so on). Capability checks belong in the pane at
        runtime. -->
 
   <DefaultSettings>
@@ -172,6 +173,7 @@ export function renderManifest(opts: ManifestOptions): string {
     <Hosts>
 ${hostBlock('Document')}
 ${hostBlock('Workbook')}
+${hostBlock('Presentation')}
     </Hosts>
 
     <Resources>

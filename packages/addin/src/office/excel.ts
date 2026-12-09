@@ -241,42 +241,57 @@ export class ExcelAdapter implements HostAdapter {
 
   async snapshot(): Promise<SnapshotPayload> {
     return Excel.run(async (context) => {
-      const sheet = context.workbook.worksheets.getActiveWorksheet()
-      sheet.load('name')
-      const used = sheet.getUsedRange(true)
-      used.load('address,values,formulas,rowCount,columnCount')
+      // A run may touch any sheet, not just the active one, so the snapshot
+      // covers every worksheet's used range. Capture point is before the first
+      // tool call, when nothing has changed yet.
+      const worksheets = context.workbook.worksheets
+      worksheets.load('items/name')
       await context.sync()
 
-      const cells = (used.rowCount ?? 0) * (used.columnCount ?? 0)
+      const captures = worksheets.items.map((sheet) => {
+        const used = sheet.getUsedRange(true)
+        used.load('address,values,formulas,rowCount,columnCount')
+        return { sheet, used }
+      })
+      await context.sync()
+
+      const sheets: SheetSnapshot[] = captures.map(({ sheet, used }) => ({
+        name: sheet.name,
+        address: used.address,
+        values: (used.values ?? []) as unknown[][],
+        formulas: (used.formulas ?? []) as unknown[][],
+        rowCount: used.rowCount ?? 0,
+        columnCount: used.columnCount ?? 0,
+      }))
+      const cells = sheets.reduce((total, s) => total + s.rowCount * s.columnCount, 0)
+
       return {
         id: `snap_${Date.now().toString(36)}`,
         host: 'excel' as const,
         createdAt: new Date().toISOString(),
         sizeBytes: cells * 16,
-        data: {
-          kind: 'range' as const,
-          sheet: sheet.name,
-          address: used.address,
-          values: used.values,
-          formulas: used.formulas,
-        },
+        data: { kind: 'workbook' as const, sheets },
       }
     })
   }
 
   async restore(snapshot: SnapshotPayload): Promise<void> {
-    const data = snapshot.data as {
-      kind: string
-      sheet: string
-      address: string
-      formulas: unknown[][]
-    }
-    if (data?.kind !== 'range') throw new Error('Snapshot cannot be restored.')
+    const data = snapshot.data as SnapshotData
+    const sheets = snapshotSheets(data)
+    if (!sheets) throw new Error('Snapshot cannot be restored.')
     await Excel.run(async (context) => {
-      const sheet = context.workbook.worksheets.getItem(data.sheet)
-      // Restore formulas rather than values: writing back computed values would
-      // turn every formula in the range into a literal.
-      sheet.getRange(data.address).formulas = data.formulas as string[][]
+      for (const saved of sheets) {
+        const sheet = context.workbook.worksheets.getItem(saved.name)
+        // Clear whatever the run left behind first: a run can add cells outside
+        // the region captured before it, and writing the old formulas back over
+        // a larger used range would leave those additions in place.
+        sheet.getUsedRange(true).clear('Contents')
+        if (saved.address && saved.formulas.length > 0) {
+          // Restore formulas rather than values: writing back computed values
+          // would turn every formula in the range into a literal.
+          sheet.getRange(saved.address).formulas = saved.formulas as string[][]
+        }
+      }
       await context.sync()
     })
   }
@@ -307,6 +322,54 @@ export class ExcelAdapter implements HostAdapter {
       return hits
     })
   }
+}
+
+/** One worksheet's captured state. Formulas carry literal cells too (Excel
+ *  returns the value for a non-formula cell), so restoring them restores the
+ *  range's contents in one write. `values` is kept for size estimation and as a
+ *  fallback for older snapshots. */
+interface SheetSnapshot {
+  name: string
+  address: string
+  values: unknown[][]
+  formulas: unknown[][]
+  rowCount: number
+  columnCount: number
+}
+
+interface SnapshotData {
+  kind?: string
+  sheets?: SheetSnapshot[]
+  /** Shape used before snapshots covered the whole workbook. */
+  sheet?: string
+  address?: string
+  values?: unknown[][]
+  formulas?: unknown[][]
+}
+
+/** Normalize a stored snapshot payload. Snapshots are in-memory only, but a
+ *  pane can outlive an upgrade mid-session, so the single-sheet shape is still
+ *  accepted. */
+function snapshotSheets(data: SnapshotData): SheetSnapshot[] | null {
+  if (data?.kind === 'workbook' && Array.isArray(data.sheets)) return data.sheets
+  if (
+    data?.kind === 'range' &&
+    typeof data.sheet === 'string' &&
+    typeof data.address === 'string'
+  ) {
+    const formulas = data.formulas ?? []
+    return [
+      {
+        name: data.sheet,
+        address: data.address,
+        values: data.values ?? [],
+        formulas,
+        rowCount: formulas.length,
+        columnCount: formulas[0]?.length ?? 0,
+      },
+    ]
+  }
+  return null
 }
 
 /** A validated Excel edit: its targets resolved, its mutations queued only by

@@ -12,7 +12,7 @@ import {
 import { resolveConfigPath, ensureDirs, DEFAULT_PORT } from './paths.js'
 import { logger } from './logging.js'
 
-export const CURRENT_CONFIG_VERSION = 3
+export const CURRENT_CONFIG_VERSION = 4
 
 const editModeSchema = z.enum(['propose', 'direct', 'agentic'])
 const contextScopeSchema = z.enum([
@@ -22,6 +22,8 @@ const contextScopeSchema = z.enum([
   'document',
   'sheet',
   'range',
+  'slide',
+  'presentation',
   'page',
 ])
 
@@ -52,11 +54,13 @@ export const settingsSchema = z.object({
   defaultMode: z.object({
     word: editModeSchema,
     excel: editModeSchema,
+    powerpoint: editModeSchema,
     browser: editModeSchema,
   }),
   defaultContext: z.object({
     word: contextScopeSchema,
     excel: contextScopeSchema,
+    powerpoint: contextScopeSchema,
     browser: contextScopeSchema,
   }),
   theme: z.enum(['light', 'dark']).nullable().optional(),
@@ -170,6 +174,31 @@ const migrations: Record<number, Migration> = {
         disabledSkills: Array.isArray(settings.disabledSkills) ? settings.disabledSkills : [],
         showImportedSkills:
           typeof settings.showImportedSkills === 'boolean' ? settings.showImportedSkills : true,
+      },
+    }
+  },
+  // v3 → v4: PowerPoint becomes a third Office host, so both per-host records
+  // gain a `powerpoint` entry. Spreading the stored record second preserves
+  // every choice the user already made on Word/Excel/browser (and any future
+  // host that happens to be in the file).
+  4: (raw) => {
+    const obj = (raw ?? {}) as Record<string, unknown>
+    const settings = (obj.settings ?? {}) as Record<string, unknown>
+    const asRecord = (v: unknown): Record<string, unknown> =>
+      v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : {}
+    return {
+      ...obj,
+      version: 4,
+      settings: {
+        ...settings,
+        defaultMode: {
+          powerpoint: DEFAULT_SETTINGS.defaultMode.powerpoint,
+          ...asRecord(settings.defaultMode),
+        },
+        defaultContext: {
+          powerpoint: DEFAULT_SETTINGS.defaultContext.powerpoint,
+          ...asRecord(settings.defaultContext),
+        },
       },
     }
   },

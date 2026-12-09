@@ -232,3 +232,65 @@ describe('ExcelAdapter.search', () => {
     expect(await new ExcelAdapter().search('nobody')).toHaveLength(0)
   })
 })
+
+describe('ExcelAdapter snapshot/restore', () => {
+  it('round-trips values and formulas and drops cells the run added', async () => {
+    const state = installExcelMock(sheet())
+    const originalFormulas = state.formulas.map((row) => [...row])
+    const adapter = new ExcelAdapter()
+    const snap = await adapter.snapshot()
+
+    // Simulate a run: overwrite a literal, replace a formula, add a row below
+    // the captured used range.
+    state.values[1][2] = 999
+    state.formulas[1][2] = 999
+    state.formulas[1][4] = '=999'
+    state.values.push(['Outer', 'Market', 1, 2, 3])
+    state.formulas.push(['Outer', 'Market', 1, 2, 3])
+
+    await adapter.restore(snap)
+
+    expect(state.formulas).toEqual(originalFormulas)
+    // Literal cells come back through the formulas grid; a formula cell's
+    // value is recalculated by Excel in production, so only its formula is
+    // asserted here.
+    expect(state.values[1][0]).toBe('Pacific NW')
+    expect(state.values[1][2]).toBe(120)
+    expect(state.values).toHaveLength(originalFormulas.length)
+  })
+
+  it('restores every sheet a run touched, not just the active one', async () => {
+    const state = installExcelMock({
+      name: 'Sales',
+      sheets: [
+        { name: 'Sales', values: [['A'], [1]], formulas: [['A'], [1]] },
+        { name: 'Notes', values: [['note']], formulas: [['note']] },
+      ],
+    })
+    const adapter = new ExcelAdapter()
+    const snap = await adapter.snapshot()
+
+    state.values[0][0] = 'changed'
+    const notes = state.sheets!.find((s) => s.name === 'Notes')!
+    notes.values[0][0] = 'changed'
+    notes.values.push(['extra'])
+
+    await adapter.restore(snap)
+
+    expect(state.values[0][0]).toBe('A')
+    expect(notes.values).toEqual([['note']])
+  })
+
+  it('clears a sheet that was empty when the snapshot was taken', async () => {
+    const state = installExcelMock({ name: 'Empty', values: [], formulas: [] })
+    const adapter = new ExcelAdapter()
+    const snap = await adapter.snapshot()
+
+    state.values.push(['typing', 'after', 'the', 'snapshot'])
+    state.formulas.push(['typing', 'after', 'the', 'snapshot'])
+
+    await adapter.restore(snap)
+
+    expect(state.values).toEqual([])
+  })
+})

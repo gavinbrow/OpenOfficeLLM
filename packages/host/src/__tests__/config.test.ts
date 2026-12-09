@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
-import { loadConfig } from '../config.js'
+import { CURRENT_CONFIG_VERSION, loadConfig } from '../config.js'
 import { resolveConfigPath } from '../paths.js'
 
 const TMP_DIR = path.join(os.tmpdir(), `ool-config-${process.pid}-${Date.now()}`)
@@ -137,5 +137,61 @@ describe('loadConfig numeric clamping', () => {
     expect(cfg.settings.agenticStepCap).toBe(30)
     expect(cfg.settings.contextTrimWarningTokens).toBe(6000)
     expect(cfg.settings.mcpServers).toHaveLength(1)
+  })
+})
+
+// v4 added PowerPoint as a third Office host, which means both per-host records
+// gained a key. A config written before that must gain the defaults without
+// losing a single value the user chose — that is the whole point of migrating
+// rather than falling back to defaults.
+describe('PowerPoint config migration', () => {
+  it('adds the powerpoint defaults to a pre-v4 config and keeps everything else', () => {
+    writeConfig(liveSettings({}))
+    const cfg = loadConfig()
+
+    expect(cfg.version).toBe(CURRENT_CONFIG_VERSION)
+    expect(cfg.version).toBe(4)
+    expect(cfg.settings.defaultMode.powerpoint).toBe('propose')
+    expect(cfg.settings.defaultContext.powerpoint).toBe('slide')
+
+    // The pre-existing per-host choices survive.
+    expect(cfg.settings.defaultMode.word).toBe('direct')
+    expect(cfg.settings.defaultMode.excel).toBe('propose')
+    expect(cfg.settings.defaultContext.excel).toBe('range')
+    // …and so does every non-host field.
+    expect(cfg.settings.importedProviders).toHaveLength(1)
+    expect(cfg.settings.mcpServers).toHaveLength(1)
+    expect(cfg.settings.mcpToolConsent).toEqual({ chemistry: { search: true } })
+    expect(cfg.settings.agents).toHaveLength(1)
+    expect(cfg.settings.providerOptions.ollamaBaseUrl).toBe('http://192.0.2.10:11434')
+    expect(cfg.settings.disabledSkills).toEqual(['outline-deck'])
+    expect(cfg.settings.showImportedSkills).toBe(false)
+    expect(cfg.settings.showReasoning).toBe(false)
+    expect(cfg.settings.pairedExtensions).toEqual([
+      'chrome-extension://abcdefghijklmnopabcdefghijklmnop',
+    ])
+  })
+
+  it('leaves a powerpoint choice already present in the file alone', () => {
+    writeConfig(
+      liveSettings({
+        defaultMode: {
+          word: 'direct',
+          excel: 'propose',
+          powerpoint: 'agentic',
+          browser: 'propose',
+        },
+        defaultContext: {
+          word: 'selection',
+          excel: 'range',
+          powerpoint: 'presentation',
+          browser: 'page',
+        },
+      }),
+    )
+    const cfg = loadConfig()
+    expect(cfg.settings.defaultMode.powerpoint).toBe('agentic')
+    expect(cfg.settings.defaultContext.powerpoint).toBe('presentation')
+    expect(cfg.settings.defaultMode.word).toBe('direct')
   })
 })

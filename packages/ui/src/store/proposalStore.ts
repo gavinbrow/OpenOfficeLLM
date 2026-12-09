@@ -6,7 +6,8 @@
 import { create } from 'zustand'
 import type { Edit } from '@openofficellm/shared'
 import { getAdapter } from '../host/bridge'
-import type { ApplyResult, HostAdapter } from '../host/adapter'
+import type { ApplyResult, HostAdapter, SnapshotPayload } from '../host/adapter'
+import { useChatStore } from './chatStore'
 
 /** Apply a batch, or say plainly that this host cannot be written to.
  *
@@ -50,6 +51,38 @@ function genId(): string {
   return `prop_${Date.now().toString(36)}_${counter}`
 }
 
+interface CapturedSnapshot {
+  snapshot: SnapshotPayload
+  conversationId: string
+}
+
+/** Capture the document before accepting proposals.
+ *
+ *  Propose mode does not apply anything during the turn, so the pre-run
+ *  snapshot would be stale by the time the user presses Apply — and could undo
+ *  their own manual edits in between. Capturing here makes "Revert run" undo
+ *  exactly the apply that changed the document. */
+async function snapshotBeforeApply(): Promise<CapturedSnapshot | null> {
+  const adapter = getAdapter()
+  if (!adapter?.snapshot) return null
+  const conversationId = useChatStore.getState().activeId ?? ''
+  try {
+    return { snapshot: await adapter.snapshot(), conversationId }
+  } catch {
+    // Applying must still work when the document is too large to snapshot.
+    return null
+  }
+}
+
+function recordApplied(captured: CapturedSnapshot | null): void {
+  if (!captured) return
+  const chat = useChatStore.getState()
+  // A chat switch during the async capture/apply already cleared the live
+  // snapshot; do not resurrect it in the new chat.
+  if (chat.activeId !== captured.conversationId && captured.conversationId !== '') return
+  chat.recordRunSnapshot(captured.snapshot, captured.conversationId, true)
+}
+
 export const useProposalStore = create<ProposalState>((set, get) => ({
   proposals: [],
   applying: false,
@@ -70,6 +103,7 @@ export const useProposalStore = create<ProposalState>((set, get) => ({
       return
     }
     set({ applying: true })
+    const captured = await snapshotBeforeApply()
     try {
       // One applyEdits call for the whole batch: Word and Excel each group a
       // single run into one undo record, so accepting five proposals still
@@ -78,6 +112,7 @@ export const useProposalStore = create<ProposalState>((set, get) => ({
         adapter,
         proposals.map((p) => p.edit),
       )
+      if (result.ok) recordApplied(captured)
       set({
         applying: false,
         proposals: result.ok ? [] : get().proposals,
@@ -100,8 +135,10 @@ export const useProposalStore = create<ProposalState>((set, get) => ({
       return
     }
     set({ applying: true })
+    const captured = await snapshotBeforeApply()
     try {
       const result = await applyOrRefuse(adapter, [proposal.edit])
+      if (result.ok) recordApplied(captured)
       set((s) => ({
         applying: false,
         proposals: result.ok ? s.proposals.filter((p) => p.id !== id) : s.proposals,

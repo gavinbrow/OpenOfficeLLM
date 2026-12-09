@@ -47,19 +47,21 @@ function requireWindows(): void {
 //
 //   ~/Library/Containers/com.microsoft.Word/Data/Documents/wef/
 //   ~/Library/Containers/com.microsoft.Excel/Data/Documents/wef/
+//   ~/Library/Containers/com.microsoft.Powerpoint/Data/Documents/wef/
 //
 // The wef folder is only created by an app that has run at least once, so its
 // presence doubles as the "is this app installed" check.
 
 /** Bundle ids of the Office apps we sideload into. */
-const DARWIN_OFFICE_APPS = ['com.microsoft.Word', 'com.microsoft.Excel']
+const DARWIN_OFFICE_APPS = ['com.microsoft.Word', 'com.microsoft.Excel', 'com.microsoft.Powerpoint']
 
 /** WEF sideload folder for one Office app under a given home directory. */
 function wefDirForApp(homeDir: string, app: string): string {
   return path.join(homeDir, 'Library', 'Containers', app, 'Data', 'Documents', 'wef')
 }
 
-/** WEF sideload folders for Word and Excel under a given home directory. */
+/** WEF sideload folders for Word, Excel and PowerPoint under a given home
+ *  directory. */
 export function wefDirs(homeDir: string = os.homedir()): Record<string, string> {
   const entries: Record<string, string> = {}
   for (const app of DARWIN_OFFICE_APPS) {
@@ -119,8 +121,8 @@ export async function registerAddinDarwin(manifest: string): Promise<{ changed: 
   const missing = DARWIN_OFFICE_APPS.filter((app) => !existingOfficeContainer(home, app))
   if (present.length === 0) {
     throw new Error(
-      'Neither Word nor Excel was found on this Mac. Install Office, start Word or Excel ' +
-        'once so its wef folder exists, then re-run --install.',
+      'None of Word, Excel or PowerPoint was found on this Mac. Install Office, start Word, ' +
+        'Excel or PowerPoint once so its wef folder exists, then re-run --install.',
     )
   }
   if (missing.length > 0) {

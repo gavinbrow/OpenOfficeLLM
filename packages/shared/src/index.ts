@@ -64,12 +64,12 @@ export interface ToolCall {
 
 /** A surface the assistant can read and act on.
  *
- *  Word and Excel are the Office task pane; `browser` is the Chrome extension
- *  acting on the active tab. They differ enormously in what they can write —
- *  a browser tab is somebody else's document — but they answer the same
+ *  Word, Excel and PowerPoint are the Office task pane; `browser` is the Chrome
+ *  extension acting on the active tab. They differ enormously in what they can
+ *  write — a browser tab is somebody else's document — but they answer the same
  *  questions about scope, context and tool dispatch, which is what this union
  *  is for. */
-export type HostKind = 'word' | 'excel' | 'browser'
+export type HostKind = 'word' | 'excel' | 'powerpoint' | 'browser'
 
 /** A host that may not have been detected yet, or may not exist at all — the
  *  pane opened in a plain browser during development, or an extension side
@@ -83,6 +83,9 @@ export type ContextScope =
   | 'document'
   | 'sheet'
   | 'range'
+  /** PowerPoint: the slide the user is on, or the whole deck. */
+  | 'slide'
+  | 'presentation'
   /** Browser: the readable content of the active tab. */
   | 'page'
 
@@ -178,9 +181,10 @@ export interface DocumentContext {
   host: DetectedHost
   scope: ContextScope
   /** Word: selection/paragraph/body text; Excel: serialized range with
-   *  sampling applied. */
+   *  sampling applied; PowerPoint: slide or deck text with shape headers. */
   text: string
-  /** Word: heading outline; Excel: sheet names + used-range schema. */
+  /** Word: heading outline; Excel: sheet names + used-range schema;
+   *  PowerPoint: slide titles (the deck outline). */
   outline?: string
   /** Excel-only: column types inferred from sampling. */
   schema?: ColumnSchema[]
@@ -262,6 +266,55 @@ export type Edit =
       pageNumber?: boolean
     }
   | { kind: 'setPageSetup'; setup: PageSetup }
+  // ─ PowerPoint ─
+  //
+  // Addressing convention for every variant below: slide indices are
+  // ZERO-BASED, exactly like Word paragraph indices — slide 0 is the first
+  // slide, and the read tools print the same numbers they expect back. Shape
+  // indices are zero-based positions in the slide's shape collection (Office.js
+  // z-order), not shape names, which are neither stable nor guaranteed unique.
+  | { kind: 'setShapeText'; slide: number; shape: number; text: string }
+  | {
+      kind: 'addSlide'
+      layout?: SlideLayout
+      title?: string
+      body?: string
+    }
+  | { kind: 'deleteSlides'; slides: number[] }
+  | { kind: 'duplicateSlide'; slide: number }
+  | { kind: 'addTextBox'; slide: number; text: string; geometry?: ShapeGeometry }
+  | {
+      kind: 'addShape'
+      slide: number
+      shapeType: GeometricShape
+      geometry?: ShapeGeometry
+      text?: string
+      fillColor?: string
+      lineColor?: string
+      lineWidth?: number
+    }
+  | {
+      kind: 'addImage'
+      slide: number
+      /** Base64 image bytes, WITHOUT a `data:` URL prefix. */
+      data: string
+      /** Defaults to image/png when omitted. */
+      mimeType?: string
+      geometry?: ShapeGeometry
+      altText?: string
+    }
+  | {
+      kind: 'addTable'
+      slide: number
+      rows: string[][]
+      headerRow?: boolean
+      geometry?: ShapeGeometry
+    }
+  | { kind: 'formatSlideText'; target: SlideTextTarget; formatting: SlideTextFormatting }
+  | { kind: 'deleteShape'; slide: number; shape: number }
+  | { kind: 'setSlideBackground'; slide: number; fill: SlideBackgroundFill }
+  | { kind: 'setAltText'; slide: number; shape: number; altText: string; title?: string }
+  | { kind: 'addSlideHyperlink'; target: SlideTextTarget; url: string; text?: string }
 
 /**
  * What a Word text operation applies to.
@@ -345,6 +398,148 @@ export interface PageSetup {
   margins?: { top?: number; bottom?: number; left?: number; right?: number }
   pageSize?: 'letter' | 'legal' | 'tabloid' | 'a3' | 'a4' | 'a5'
 }
+
+// ─── PowerPoint ──────────────────────────────────────────────────────────
+//
+// PowerPoint's object model is shallower than Word's: slides hold shapes,
+// shapes hold text frames or tables. These types describe the subset Office.js
+// actually exposes. Everything deliberately absent is listed here so the host
+// prompt can be honest about it: speaker notes, slide reordering, animations,
+// transitions, and master/layout editing have no API (see the plan's capability
+// matrix). "Not supported" is a fact to tell the model, never something to
+// fake with a destructive export/delete/reinsert dance.
+
+/** What a slide text operation applies to.
+ *
+ *  `selection` is the default because it matches what the user is looking at.
+ *  `slide` means every text frame on that slide (tables included); `shape`
+ *  narrows to one shape's text frame. `search` finds a literal phrase anywhere
+ *  in the deck, which is the only way to reach a run of text inside a shape
+ *  without first resolving its index.
+ */
+export type SlideTextTarget =
+  | { kind: 'selection' }
+  | { kind: 'slide'; slide: number }
+  | { kind: 'shape'; slide: number; shape: number }
+  | {
+      kind: 'search'
+      search: string
+      matchCase?: boolean
+      wholeWord?: boolean
+      /** Apply to the first hit rather than every hit. */
+      firstOnly?: boolean
+    }
+
+/**
+ * Character- and paragraph-level formatting PowerPoint can actually set.
+ *
+ * This is deliberately NOT Word's `TextFormatting`: there are no named styles,
+ * no highlight colour, and no outline levels. Every field is optional and an
+ * omitted field is left alone — a formatter that cleared unmentioned properties
+ * would wipe a deck's design on the first bold request.
+ */
+export interface SlideTextFormatting {
+  // Character
+  bold?: boolean
+  italic?: boolean
+  /** Single underline only; PowerPoint has no named underline styles. */
+  underline?: boolean
+  strikeThrough?: boolean
+  superscript?: boolean
+  subscript?: boolean
+  allCaps?: boolean
+  /** `#RRGGBB` or a colour name. */
+  color?: string
+  /** Points. */
+  size?: number
+  /** Font family name, e.g. "Calibri". */
+  fontName?: string
+
+  // Paragraph
+  alignment?: TextAlignment
+  /** `true` adds a bullet, `false` removes it. */
+  bullet?: boolean
+  /** Bullet glyph, e.g. "•" or "–". Ignored when `bullet` is false. */
+  bulletCharacter?: string
+  /** Outline level within the placeholder, 0–8. */
+  level?: number
+  /** Points between lines. */
+  lineSpacing?: number
+  /** Points of space before/after the paragraph. */
+  spaceBefore?: number
+  spaceAfter?: number
+  /** Points of indent. */
+  leftIndent?: number
+  rightIndent?: number
+}
+
+/** Built-in slide layout, named semantically. The adapter resolves these to the
+ *  deck's own (possibly localized) layout names; they are not literal Office
+ *  UI strings. */
+export type SlideLayout =
+  | 'titleSlide'
+  | 'titleAndContent'
+  | 'sectionHeader'
+  | 'twoContent'
+  | 'comparison'
+  | 'titleOnly'
+  | 'blank'
+  | 'contentWithCaption'
+  | 'pictureWithCaption'
+
+/** Geometric shapes exposed by Office.js. A neutral vocabulary: the adapter
+ *  maps each to the matching `PowerPoint.GeometricShapeType` member. */
+export type GeometricShape =
+  | 'rectangle'
+  | 'roundedRectangle'
+  | 'ellipse'
+  | 'triangle'
+  | 'rightTriangle'
+  | 'diamond'
+  | 'pentagon'
+  | 'hexagon'
+  | 'chevron'
+  | 'star'
+  | 'arrow'
+  | 'line'
+  | 'heart'
+  | 'cloud'
+
+/** Position and size on the slide. Inches, not Office.js points — slides are
+ *  described in inches everywhere a human looks at them. Omitted fields keep
+ *  the adapter's default placement. */
+export interface ShapeGeometry {
+  left?: number
+  top?: number
+  width?: number
+  height?: number
+}
+
+export interface SlideGradientStop {
+  /** `#RRGGBB` or a colour name. */
+  color: string
+  /** 0–100. */
+  position: number
+}
+
+/** A slide background fill. PowerPoint 1.10 exposes the background fill API;
+ *  older builds refuse the edit rather than silently doing nothing. */
+export type SlideBackgroundFill =
+  | { type: 'solid'; color: string }
+  | { type: 'gradient'; stops: SlideGradientStop[]; angle?: number }
+  | {
+      type: 'pattern'
+      /** Pattern name as PowerPoint's pattern-fill vocabulary, e.g. "percent50". */
+      pattern: string
+      foregroundColor: string
+      backgroundColor: string
+    }
+  | {
+      type: 'picture'
+      /** Base64 image bytes, WITHOUT a `data:` URL prefix. */
+      data: string
+      mimeType?: string
+    }
 
 export interface CellValue {
   /** e.g. "A1" or "B12". */
@@ -535,8 +730,13 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultModel: undefined,
   // The browser cannot be edited the way a document can, so its mode is fixed
   // at 'propose' in the UI; the entry exists so the record is total.
-  defaultMode: { word: 'propose', excel: 'propose', browser: 'propose' },
-  defaultContext: { word: 'selection', excel: 'range', browser: 'page' },
+  defaultMode: { word: 'propose', excel: 'propose', powerpoint: 'propose', browser: 'propose' },
+  defaultContext: {
+    word: 'selection',
+    excel: 'range',
+    powerpoint: 'slide',
+    browser: 'page',
+  },
   theme: undefined,
   contextTrimWarningTokens: 6000,
   agenticStepCap: 30,

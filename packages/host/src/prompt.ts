@@ -11,6 +11,7 @@ import type {
   ContentBlock,
   DocumentContext,
   EditMode,
+  HostKind,
 } from '@openofficellm/shared'
 import { getMeta, getBytes, extractTextOcr } from './attachments/index.js'
 import { logger } from './logging.js'
@@ -20,20 +21,25 @@ const MODE_GUIDANCE: Record<EditMode, string> = {
     'EDIT MODE: propose.',
     'When the user asks for a change, call the appropriate edit tool. Edits are',
     'staged for the user to review and approve — they are NOT applied yet, so do',
-    'not claim you have changed the document. Say what you are proposing.',
+    'not claim you have changed the document. Say what you are proposing. When the',
+    'user accepts a batch, a snapshot is taken first, so that batch can be',
+    'reverted in one step.',
   ].join(' '),
   direct: [
     'EDIT MODE: direct.',
-    'Edit tools apply immediately to the live document. The user can undo with',
-    'Ctrl+Z. Make the change the user asked for and nothing more — do not',
-    'reformat, retitle, or "improve" material you were not asked about.',
+    'Edit tools apply immediately to the live document. A snapshot is taken before',
+    'the run, so the user can click "Revert run" to undo everything in one step',
+    '(Ctrl+Z still undoes the most recent batch). Make the change the user asked',
+    'for and nothing more — do not reformat, retitle, or "improve" material you',
+    'were not asked about.',
   ].join(' '),
   agentic: [
     'EDIT MODE: agentic.',
     'You may chain tool calls to complete a multi-step task. Read before you',
     'write. Work in small verifiable steps and stop as soon as the task is done.',
-    'The whole run can be reverted as one unit, so prefer a coherent sequence',
-    'over many unrelated edits.',
+    'The whole run is snapshotted before the first edit and can be reverted as one',
+    'unit with "Revert run", so prefer a coherent sequence over many unrelated',
+    'edits.',
   ].join(' '),
 }
 
@@ -73,6 +79,22 @@ const WORD_EDITING_NOTES = [
   'before making further edits by number.',
 ].join(' ')
 
+/** The PowerPoint equivalent: its addressing vocabulary, and the limits that
+ *  come from Office.js rather than from us. A model that promises speaker notes
+ *  or slide reordering produces a run that cannot be completed, so the honest
+ *  "there is no API for this" belongs in the prompt. */
+const POWERPOINT_EDITING_NOTES = [
+  'You are working in a slide deck. Slides and shapes are addressed by index:',
+  'slide 0 is the first slide, and shape 0 is the first shape on that slide in the',
+  'order the read tools print them. Re-read after adding or deleting slides — every',
+  'later index shifts. Target the `selection` to format what the user has selected,',
+  'and `search` to reach a phrase anywhere in the deck. Tables are shapes with',
+  'their own cells; edit table text through the table, not as a text frame.',
+  'Some things have no Office API, so say so instead of improvising: speaker notes,',
+  'reordering slides, animations, transitions, and editing slide masters or',
+  'layouts. Do not promise any of those.',
+].join(' ')
+
 /** Word truncates on characters rather than tokens deliberately: a token
  *  estimate that is wrong in the unsafe direction costs the user a failed
  *  request, and character counts are exact. ~4 chars/token is the usual ratio. */
@@ -109,11 +131,26 @@ function describeScope(ctx: DocumentContext): string {
       return 'the active worksheet'
     case 'range':
       return 'the currently selected cell range'
+    case 'slide':
+      return 'the slide the user is currently viewing'
+    case 'presentation':
+      return 'the full deck, slide by slide'
     case 'page':
       return 'the readable content of the page the user is viewing'
     default:
       return 'the current document context'
   }
+}
+
+const APP_NAME: Record<HostKind, string> = {
+  word: 'Word',
+  excel: 'Excel',
+  powerpoint: 'PowerPoint',
+  browser: 'the browser',
+}
+
+function appNameFor(ctx: DocumentContext): string {
+  return ctx.host === 'none' ? APP_NAME.word : APP_NAME[ctx.host]
 }
 
 /**
@@ -131,7 +168,7 @@ export function renderContextSection(ctx: DocumentContext | undefined): string |
   if (!hasText && !hasOutline && !hasSchema) return null
 
   const parts: string[] = []
-  const appName = ctx.host === 'excel' ? 'Excel' : 'Word'
+  const appName = appNameFor(ctx)
   parts.push(
     ctx.isAttachment && ctx.fileName
       ? `The user attached a file "${ctx.fileName}". The following is its contents, extracted just now.`
@@ -145,9 +182,11 @@ export function renderContextSection(ctx: DocumentContext | undefined): string |
     const outlineHeading =
       ctx.host === 'excel'
         ? 'Workbook structure'
-        : ctx.host === 'browser'
-          ? 'Page outline'
-          : 'Document outline'
+        : ctx.host === 'powerpoint'
+          ? 'Presentation structure'
+          : ctx.host === 'browser'
+            ? 'Page outline'
+            : 'Document outline'
     parts.push(`## ${outlineHeading}\n${text}`)
   }
 
@@ -170,7 +209,9 @@ export function renderContextSection(ctx: DocumentContext | undefined): string |
       parts.push(
         ctx.host === 'browser'
           ? 'This content was truncated because the page is large. Use search_page to find specific parts if you need more.'
-          : 'This content was truncated because the document is large. Use the read tools to fetch specific parts if you need more.',
+          : ctx.host === 'powerpoint'
+            ? 'This content was truncated because the deck is large. Use the read tools to fetch specific slides if you need more.'
+            : 'This content was truncated because the document is large. Use the read tools to fetch specific parts if you need more.',
       )
     }
   }
@@ -231,6 +272,7 @@ export function buildSystemPrompt(opts: BuildPromptOptions): string {
       )
       sections.push(MODE_GUIDANCE[req.mode] ?? MODE_GUIDANCE.propose)
       if (req.context?.host === 'word') sections.push(WORD_EDITING_NOTES)
+      if (req.context?.host === 'powerpoint') sections.push(POWERPOINT_EDITING_NOTES)
     }
   }
 

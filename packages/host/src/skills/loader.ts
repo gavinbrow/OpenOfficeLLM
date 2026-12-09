@@ -26,6 +26,8 @@ const VALID_SCOPES: ContextScope[] = [
   'document',
   'sheet',
   'range',
+  'slide',
+  'presentation',
   'page',
 ]
 
@@ -33,7 +35,7 @@ function asString(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() ? v.trim() : undefined
 }
 
-const HOST_KINDS: readonly HostKind[] = ['word', 'excel', 'browser']
+const HOST_KINDS: readonly HostKind[] = ['word', 'excel', 'powerpoint', 'browser']
 
 function asHosts(v: unknown): HostKind[] {
   const list = Array.isArray(v) ? v : typeof v === 'string' ? v.split(/[,\s]+/) : []

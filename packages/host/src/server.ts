@@ -129,19 +129,30 @@ export function attachExtractedText(id: string, text: string): boolean {
 }
 
 /** Body accepted by PUT /api/skills/:id. The id is taken from the path so a
- *  body cannot name a different file than the URL it was sent to. */
-const skillWriteSchema = z.object({
+ *  body cannot name a different file than the URL it was sent to. Exported for
+ *  the contract tests. */
+export const skillWriteSchema = z.object({
   name: z.string().min(1).max(120),
   description: z.string().max(500).default(''),
   hosts: z
-    .array(z.enum(['word', 'excel', 'browser']))
-    .max(3)
+    .array(z.enum(['word', 'excel', 'powerpoint', 'browser']))
+    .max(4)
     .default([]),
   mode: z.enum(['propose', 'direct', 'agentic']).optional(),
   model: z.string().max(200).optional(),
   icon: z.string().max(8).optional(),
   contextScope: z
-    .enum(['none', 'selection', 'paragraph', 'document', 'sheet', 'range', 'page'])
+    .enum([
+      'none',
+      'selection',
+      'paragraph',
+      'document',
+      'sheet',
+      'range',
+      'slide',
+      'presentation',
+      'page',
+    ])
     .optional(),
   prompt: z.string().min(1).max(20_000),
 })
@@ -175,8 +186,8 @@ function findAddinDist(): string {
 
 /** Narrow a `?host=` query value to a real host. Anything else means "do not
  *  filter", which is the right answer for a caller that did not say. */
-function isHostKind(v: string | undefined): v is HostKind {
-  return v === 'word' || v === 'excel' || v === 'browser'
+export function isHostKind(v: string | undefined): v is HostKind {
+  return v === 'word' || v === 'excel' || v === 'powerpoint' || v === 'browser'
 }
 
 function ownOrigin(port: number): string {
