@@ -1,7 +1,8 @@
 // PowerPoint prompt wiring: how the host names the app, describes the two
 // deck scopes, and states the API-imposed limits. The limits matter as much as
-// the capabilities — a model promised speaker notes or slide reordering will
-// produce a run that cannot finish.
+// the capabilities — a model promised speaker notes or animations will produce
+// a run that cannot finish — while reordering and slide size are real APIs and
+// have to be described as supported.
 
 import { describe, it, expect, vi } from 'vitest'
 import type { ChatRequest, DocumentContext } from '@openofficellm/shared'
@@ -93,9 +94,16 @@ describe('buildSystemPrompt (powerpoint)', () => {
   it('states the limits that come from Office.js rather than improvising', () => {
     const out = buildSystemPrompt({ req: req({ context: deckCtx }), hasTools: true })
     expect(out).toContain('speaker notes')
-    expect(out).toContain('reordering slides')
     expect(out).toContain('animations')
     expect(out).toContain('masters or')
+    expect(out).not.toContain('reordering slides')
+  })
+
+  it('describes reordering and slide size as supported', () => {
+    const out = buildSystemPrompt({ req: req({ context: deckCtx }), hasTools: true })
+    expect(out).toContain('move_slide')
+    expect(out).toContain('set_slide_size')
+    expect(out).toContain('final position')
   })
 
   it('does not leak the Word formatting notes into a deck', () => {

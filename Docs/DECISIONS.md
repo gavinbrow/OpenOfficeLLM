@@ -170,15 +170,15 @@ following rules:
 4. **Snapshot/restore fidelity is per host and stated honestly.** Word captures
    the document body as OOXML; Excel captures the values and formulas of the
    touched sheets; PowerPoint captures per-slide text plus shape geometry and
-   formatting, because there is no OOXML access. PowerPoint's "Revert run" is
+   formatting and the deck's slide order (restored with `Slide.moveTo`), because
+   there is no OOXML access. PowerPoint's "Revert run" is
    a best-effort safety net, not a document-level undo. The README and the
    host prompt say so, and PowerPoint's own undo remains the authority for the
    last change.
 5. **API-imposed limitations are documented, never faked.** Office.js exposes
-   no speaker notes (office-js#3269), no slide-move API, no animations or
+   no speaker notes (office-js#3269), no animations or
    transitions, no master/layout editing, and no PowerPoint comments. The
-   assistant tells the user it cannot do these; no destructive
-   export/delete/reinsert dance pretends otherwise.
+   assistant tells the user it cannot do these; nothing is faked.
 6. **`duplicateSlide` is an export plus insert.** The only non-destructive way
    to copy a slide with the current API is to export it (PowerPointApi 1.10)
    and insert the result (1.2). The inserted copy is a real, editable slide;
@@ -197,3 +197,12 @@ following rules:
 - The XML manifest declares a third host (`<Host Name="Presentation"/>`) and
   macOS provisioning copies it to a third `wef` folder; Windows registration
   was already host-agnostic.
+
+**Correction (2026-12-09, after the plan was written).** The plan's capability
+matrix assumed there was no slide-move API and did not model slide size, so an
+earlier draft of this ADR listed reordering as impossible. Verified against the
+TypeScript declarations in `@types/office-js`: `PowerPoint.Slide.moveTo(index)`
+exists at **PowerPointApi 1.8** (zero-based final position) and
+`PowerPoint.PageSetup.slideWidth` / `slideHeight` (points) exist at **1.10**.
+Both are now implemented as `moveSlide` and `setSlideSize`. The remaining
+no-API list above is what actually has no API.

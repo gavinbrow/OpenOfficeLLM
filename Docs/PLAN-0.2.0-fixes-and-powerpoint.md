@@ -289,3 +289,14 @@ _Last updated 2026-12-09._
   updater is the broken one, the first hop for existing installs must go
   through `scripts/install-macos.sh` (macOS) or the Windows installer; the
   release notes say so explicitly. See Part D, Phase 4.
+- **Follow-up — capability corrections (2026-12-09).** Verified against
+  `@types/office-js` that the plan's "no reorder API" assumption was wrong:
+  `Slide.moveTo` exists at PowerPointApi 1.8 and `PageSetup.slideWidth` /
+  `slideHeight` at 1.10. Added `moveSlide`, `setSlideSize` and
+  `setTableCellText` (protocol, adapter, tools, previews, snapshot-order
+  restore, tests) and the `move_slide`, `set_slide_size`, `set_table_cell_text`
+  tools. Also trimmed the six genuinely unsettable `SlideTextFormatting` fields
+  (bullet character, line spacing, space before/after, left/right indent) and
+  the gradient stops/angle from the protocol, since `ParagraphFormat` exposes
+  only alignment and indent level and `setGradientFill` only chooses a type.
+  The plan's Part C capability matrix is superseded on those points.

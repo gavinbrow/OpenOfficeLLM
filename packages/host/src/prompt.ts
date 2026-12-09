@@ -81,18 +81,22 @@ const WORD_EDITING_NOTES = [
 
 /** The PowerPoint equivalent: its addressing vocabulary, and the limits that
  *  come from Office.js rather than from us. A model that promises speaker notes
- *  or slide reordering produces a run that cannot be completed, so the honest
- *  "there is no API for this" belongs in the prompt. */
+ *  or animations produces a run that cannot be completed, so the honest
+ *  "there is no API for this" belongs in the prompt. Reordering and slide size
+ *  DO have APIs (1.8 and 1.10), so they are named rather than disclaimed. */
 const POWERPOINT_EDITING_NOTES = [
   'You are working in a slide deck. Slides and shapes are addressed by index:',
   'slide 0 is the first slide, and shape 0 is the first shape on that slide in the',
-  'order the read tools print them. Re-read after adding or deleting slides — every',
-  'later index shifts. Target the `selection` to format what the user has selected,',
+  'order the read tools print them. Re-read after adding, deleting, duplicating or',
+  'moving slides — every later index shifts, and move_slide places a slide at its',
+  'final position. Target the `selection` to format what the user has selected,',
   'and `search` to reach a phrase anywhere in the deck. Tables are shapes with',
   'their own cells; edit table text through the table, not as a text frame.',
-  'Some things have no Office API, so say so instead of improvising: speaker notes,',
-  'reordering slides, animations, transitions, and editing slide masters or',
-  'layouts. Do not promise any of those.',
+  'You can reorder slides with move_slide and change the deck-wide size with',
+  'set_slide_size (inches, e.g. 13.333 × 7.5).',
+  'Some things have no Office API, so say so instead of improvising: speaker',
+  'notes, animations, transitions, editing slide masters or layouts, and',
+  'PowerPoint comments. Do not promise any of those.',
 ].join(' ')
 
 /** Word truncates on characters rather than tokens deliberately: a token

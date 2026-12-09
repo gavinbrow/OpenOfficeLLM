@@ -4,10 +4,12 @@
 // Pure: no Office.js calls, so every rule here is unit-testable without a deck.
 // It mirrors `wordFormat.ts`, with one important difference: PowerPoint exposes
 // far less than Word. There are no named styles, no highlight colour, no
-// paragraph spacing or indents, and no bullet-glyph setter. Those gaps are
-// reported as `unsupported` rather than silently dropped, because a formatter
-// that accepts "line spacing 1.5" and changes nothing teaches the model that the
-// request worked while the user sees no change.
+// paragraph spacing or indents, and no bullet-glyph setter. Those gaps are NOT
+// part of the shared protocol either — `SlideTextFormatting` declares only the
+// properties the API can actually set — so an unrecognised property is reported
+// as `unknown` rather than silently dropped. A formatter that accepts "line
+// spacing 1.5" and changes nothing teaches the model that the request worked
+// while the user sees no change.
 //
 // Enums are represented as string-literal unions whose members are exactly the
 // Office.js enum *values* (PowerPoint's enums are string-valued). That keeps this
@@ -469,8 +471,8 @@ export function resolvePattern(raw: string): PptBackgroundPattern | null {
 /** A validated background fill, still using Office.js enum strings. */
 export type ResolvedBackground =
   | { type: 'solid'; color: string }
-  /** Gradient stops and angle have no setter in PowerPointApi 1.10 — the API can
-   *  only choose the gradient type — so the plan carries an honest note. */
+  /** Stops and angle are not modelled at all: PowerPointApi 1.10 can only
+   *  choose the gradient type, so the plan carries an honest note. */
   | { type: 'gradient'; note: string }
   | {
       type: 'pattern'
@@ -480,7 +482,7 @@ export type ResolvedBackground =
     }
   | { type: 'picture'; data: string; note: string }
 
-/** Office.js has no gradient-stop API: report it rather than pretending. */
+/** Validate a background fill. */
 export function resolveBackground(
   fill: SlideBackgroundFill,
 ): ResolvedBackground | { error: string } {
@@ -491,17 +493,6 @@ export function resolveBackground(
       return { type: 'solid', color }
     }
     case 'gradient': {
-      if (!Array.isArray(fill.stops) || fill.stops.length < 2) {
-        return { error: 'A gradient needs at least two stops.' }
-      }
-      for (const stop of fill.stops) {
-        if (!resolveColor(stop.color)) {
-          return { error: `"${stop.color}" is not a colour (use #RRGGBB).` }
-        }
-        if (typeof stop.position !== 'number' || stop.position < 0 || stop.position > 100) {
-          return { error: 'Gradient stop positions are percentages from 0 to 100.' }
-        }
-      }
       return {
         type: 'gradient',
         note: 'Office.js can only set a linear gradient type — it has no API for stop colours or angle, so the theme gradient was applied',
@@ -569,23 +560,7 @@ const FONT_KEYS = [
 
 const PARAGRAPH_KEYS = ['alignment', 'bullet', 'level'] as const
 
-/** Properties the shared protocol carries but Office.js cannot set. Named so
- *  the error message can say exactly what is missing instead of "unknown". */
-const UNSUPPORTED_KEYS = [
-  'bulletCharacter',
-  'lineSpacing',
-  'spaceBefore',
-  'spaceAfter',
-  'leftIndent',
-  'rightIndent',
-] as const
-
 export const SLIDE_FORMATTING_KEYS: string[] = [...FONT_KEYS, ...PARAGRAPH_KEYS]
-
-/** Formattings the shared protocol carries but PowerPoint cannot set. Exported
- *  so the adapter can refuse an edit built by an older tool rather than quietly
- *  dropping half of it. */
-export const UNSUPPORTED_SLIDE_FORMATTING_KEYS: string[] = [...UNSUPPORTED_KEYS]
 
 const KEY_ALIASES: Record<string, string> = {
   fontsize: 'size',
@@ -609,25 +584,14 @@ const KEY_ALIASES: Record<string, string> = {
   bullets: 'bullet',
   indentlevel: 'level',
   outlinelevel: 'level',
-  lineheight: 'lineSpacing',
-  spacebefore: 'spaceBefore',
-  spaceafter: 'spaceAfter',
-  indent: 'leftIndent',
-  leftindent: 'leftIndent',
-  rightindent: 'rightIndent',
-  leftmargin: 'leftIndent',
-  rightmargin: 'rightIndent',
-  bulletchar: 'bulletCharacter',
-  bulletglyph: 'bulletCharacter',
 }
 
 function canonicalKey(raw: string): string | null {
   if (SLIDE_FORMATTING_KEYS.includes(raw)) return raw
-  if ((UNSUPPORTED_KEYS as readonly string[]).includes(raw)) return raw
   const key = raw.toLowerCase().replace(/[^a-z]/g, '')
   const alias = KEY_ALIASES[key]
   if (alias) return alias
-  const exact = [...SLIDE_FORMATTING_KEYS, ...UNSUPPORTED_KEYS].find((k) => k.toLowerCase() === key)
+  const exact = SLIDE_FORMATTING_KEYS.find((k) => k.toLowerCase() === key)
   return exact ?? null
 }
 
@@ -654,8 +618,6 @@ function asNumber(v: unknown): number | null {
 
 export interface NormalizedSlideFormatting {
   formatting: SlideTextFormatting
-  /** Properties that exist in the protocol but have no PowerPoint setter. */
-  unsupported: string[]
   /** Properties this formatter does not know at all. */
   unknown: string[]
   /** Known properties whose value could not be used, with the reason. */
@@ -665,14 +627,12 @@ export interface NormalizedSlideFormatting {
 /**
  * Turn a raw tool-argument bag into formatting PowerPoint can apply.
  *
- * The distinction between `unsupported` (protocol has it, Office.js does not)
- * and `unknown` (not a formatting property) matters to the model: the first
- * means "ask the user to do it by hand", the second means "stop sending that
- * key". Both are reported; neither is silently dropped.
+ * An unrecognised key is reported as `unknown` rather than dropped: a model
+ * that sends "lineSpacing" needs to learn that PowerPoint's API has no such
+ * setter, not have half its request silently disappear.
  */
 export function normalizeSlideFormatting(raw: Record<string, unknown>): NormalizedSlideFormatting {
   const formatting: SlideTextFormatting = {}
-  const unsupported: string[] = []
   const unknown: string[] = []
   const invalid: string[] = []
 
@@ -681,11 +641,6 @@ export function normalizeSlideFormatting(raw: Record<string, unknown>): Normaliz
     const key = canonicalKey(rawKey)
     if (!key) {
       unknown.push(rawKey)
-      continue
-    }
-
-    if ((UNSUPPORTED_KEYS as readonly string[]).includes(key)) {
-      unsupported.push(`${key} (PowerPoint's API has no ${key} setter)`)
       continue
     }
 
@@ -750,15 +705,12 @@ export function normalizeSlideFormatting(raw: Record<string, unknown>): Normaliz
         else formatting.level = Math.round(n)
         break
       }
-      case 'bulletCharacter':
-        // Handled by UNSUPPORTED_KEYS above; retained so the switch is total.
-        break
       default:
         unknown.push(rawKey)
     }
   }
 
-  return { formatting, unsupported, unknown, invalid }
+  return { formatting, unknown, invalid }
 }
 
 export function hasAnySlideFormatting(f: SlideTextFormatting): boolean {

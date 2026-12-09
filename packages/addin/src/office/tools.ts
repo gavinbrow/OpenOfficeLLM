@@ -18,7 +18,6 @@ import type {
   Edit,
   ShapeGeometry,
   SlideBackgroundFill,
-  SlideGradientStop,
   SlideTextFormatting,
   SlideTextTarget,
   TextAlignment,
@@ -580,9 +579,25 @@ const WRITE_TOOLS_POWERPOINT: ToolDefinition[] = [
     },
   },
   {
+    name: 'set_table_cell_text',
+    description:
+      'Replace the text in one cell of a table shape. Row and column numbers are zero-based, as read_slide prints them. Merged-away cells cannot be written; edit the top-left cell of the merged area.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        shape: SLIDE_TARGET_PARAMS.shape,
+        row: { type: 'number', description: 'Zero-based row index within the table.' },
+        col: { type: 'number', description: 'Zero-based column index within the table.' },
+        text: { type: 'string', description: 'The cell text.' },
+      },
+      required: ['slide', 'shape', 'row', 'col', 'text'],
+    },
+  },
+  {
     name: 'add_slide',
     description:
-      'Append a new slide at the end of the deck, optionally using a named built-in layout and filling its title and body placeholders. There is no API to insert a slide in the middle or reorder slides.',
+      'Append a new slide at the end of the deck, optionally using a named built-in layout and filling its title and body placeholders. A new slide is always appended; use move_slide afterwards to put it where you want it.',
     parameters: {
       type: 'object',
       properties: {
@@ -632,6 +647,32 @@ const WRITE_TOOLS_POWERPOINT: ToolDefinition[] = [
       type: 'object',
       properties: { slide: SLIDE_TARGET_PARAMS.slide },
       required: ['slide'],
+    },
+  },
+  {
+    name: 'move_slide',
+    description:
+      'Move a slide to a new position in the deck. Both numbers are zero-based; "to" is the FINAL position (0 = first). Later slides shift to close the gap, so re-read before further numbered edits.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: SLIDE_TARGET_PARAMS.slide,
+        to: { type: 'number', description: 'Final zero-based position for the slide.' },
+      },
+      required: ['slide', 'to'],
+    },
+  },
+  {
+    name: 'set_slide_size',
+    description:
+      'Set the deck-wide slide size in inches, e.g. 13.333 × 7.5 for widescreen or 10 × 7.5 for 4:3. Valid range is 1–56 inches each way.',
+    parameters: {
+      type: 'object',
+      properties: {
+        width: { type: 'number', description: 'Slide width in inches.' },
+        height: { type: 'number', description: 'Slide height in inches.' },
+      },
+      required: ['width', 'height'],
     },
   },
   {
@@ -707,7 +748,7 @@ const WRITE_TOOLS_POWERPOINT: ToolDefinition[] = [
   {
     name: 'format_slide_text',
     description:
-      'Change how slide text looks: font, size, colour, bold/italic/underline, capitals, alignment, bullets and indent level. Target the selection (default), a whole slide, one shape, or every occurrence of a phrase. Only the properties you name change. PowerPoint has no paragraph spacing or indent API, so those are refused rather than ignored.',
+      'Change how slide text looks: font, size, colour, bold/italic/underline, capitals, alignment, bullets and indent level. Target the selection (default), a whole slide, one shape, or every occurrence of a phrase. Only the properties you name change. PowerPoint has no paragraph spacing or indent API, so those arguments are reported as unsupported rather than ignored.',
     parameters: {
       type: 'object',
       properties: { ...SLIDE_TARGET_PARAMS, ...SLIDE_FORMAT_PARAMS },
@@ -726,26 +767,13 @@ const WRITE_TOOLS_POWERPOINT: ToolDefinition[] = [
   {
     name: 'set_slide_background',
     description:
-      'Set a slide background: solid colour, gradient, pattern, or a picture from base64 data. Office.js can choose a gradient type but cannot set its stops or angle.',
+      'Set a slide background: solid colour, gradient, pattern, or a picture from base64 data. Office.js can choose a linear gradient type but cannot set its stops or angle, so a gradient keeps the theme colours.',
     parameters: {
       type: 'object',
       properties: {
         slide: SLIDE_TARGET_PARAMS.slide,
         type: { type: 'string', enum: ['solid', 'gradient', 'pattern', 'picture'] },
         color: { type: 'string', description: 'Solid fill colour as #RRGGBB.' },
-        stops: {
-          type: 'array',
-          description: 'Gradient stops (validated, but the API cannot apply their colours).',
-          items: {
-            type: 'object',
-            properties: {
-              color: { type: 'string' },
-              position: { type: 'number', description: '0–100.' },
-            },
-            required: ['color', 'position'],
-          },
-        },
-        angle: { type: 'number', description: 'Gradient angle in degrees.' },
         pattern: { type: 'string', description: 'Pattern name, e.g. percent50 or diagonalBrick.' },
         foregroundColor: { type: 'string', description: 'Pattern foreground as #RRGGBB.' },
         backgroundColor: { type: 'string', description: 'Pattern background as #RRGGBB.' },
@@ -1127,8 +1155,8 @@ function slideFormattingArgs(args: Record<string, unknown>): {
   for (const [key, value] of Object.entries(args)) {
     if (!SLIDE_TARGET_KEYS.has(key)) raw[key] = value
   }
-  const { formatting, unsupported, unknown, invalid } = normalizeSlideFormatting(raw)
-  const problems = [...invalid, ...unsupported]
+  const { formatting, unknown, invalid } = normalizeSlideFormatting(raw)
+  const problems = [...invalid]
   if (unknown.length > 0) {
     problems.push(
       `${unknown.join(', ')} — not a formatting property. Supported: ${SLIDE_FORMATTING_KEYS.join(', ')}`,
@@ -1597,6 +1625,30 @@ export async function executeDocumentTool(
         )
       }
 
+      case 'set_table_cell_text': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const shape = shapeNumberArg(args)
+        if ('error' in shape) return { content: shape.error, isError: true }
+        const row = requireIndex(args, 'row')
+        const col = requireIndex(args, 'col')
+        if (row === null) {
+          return { content: 'set_table_cell_text needs a zero-based "row".', isError: true }
+        }
+        if (col === null) {
+          return { content: 'set_table_cell_text needs a zero-based "col".', isError: true }
+        }
+        const text = typeof args.text === 'string' ? args.text : null
+        if (text === null) {
+          return { content: 'set_table_cell_text requires "text".', isError: true }
+        }
+        return stageOrApply(
+          ctx,
+          { kind: 'setTableCellText', slide: slide.value, shape: shape.value, row, col, text },
+          `Set table cell ${row + 1},${col + 1} on slide ${slide.value}`,
+        )
+      }
+
       case 'add_slide': {
         const rawLayout =
           typeof args.layout === 'string' && args.layout.trim() ? args.layout.trim() : undefined
@@ -1638,6 +1690,36 @@ export async function executeDocumentTool(
           ctx,
           { kind: 'duplicateSlide', slide: slide.value },
           `Duplicate slide ${slide.value}`,
+        )
+      }
+
+      case 'move_slide': {
+        const slide = slideNumberArg(args)
+        if ('error' in slide) return { content: slide.error, isError: true }
+        const to = requireIndex(args, 'to')
+        if (to === null) {
+          return { content: 'move_slide needs a zero-based "to" position.', isError: true }
+        }
+        return stageOrApply(
+          ctx,
+          { kind: 'moveSlide', slide: slide.value, to },
+          `Move slide ${slide.value} to position ${to}`,
+        )
+      }
+
+      case 'set_slide_size': {
+        const width = given(args.width) ? Number(args.width) : Number.NaN
+        const height = given(args.height) ? Number(args.height) : Number.NaN
+        if (!Number.isFinite(width) || !Number.isFinite(height)) {
+          return {
+            content: 'set_slide_size needs numeric "width" and "height" in inches.',
+            isError: true,
+          }
+        }
+        return stageOrApply(
+          ctx,
+          { kind: 'setSlideSize', width, height },
+          `Set the slide size to ${width} × ${height} in`,
         )
       }
 
@@ -1806,26 +1888,9 @@ export async function executeDocumentTool(
           }
           fill = { type: 'solid', color }
         } else if (type === 'gradient') {
-          const raw = Array.isArray(args.stops) ? args.stops : []
-          const stops: SlideGradientStop[] = []
-          for (const item of raw) {
-            if (!item || typeof item !== 'object') continue
-            const stop = item as Record<string, unknown>
-            const color = typeof stop.color === 'string' ? stop.color.trim() : ''
-            const position = Number(stop.position)
-            if (!color || !Number.isFinite(position)) {
-              return {
-                content: 'Each gradient stop needs a "color" and a numeric "position" (0–100).',
-                isError: true,
-              }
-            }
-            stops.push({ color, position })
-          }
-          if (stops.length < 2) {
-            return { content: 'A gradient needs at least two stops.', isError: true }
-          }
-          const angle = given(args.angle) ? Number(args.angle) : undefined
-          fill = { type: 'gradient', stops, angle }
+          // Stops and angle are not modelled: the API only chooses the gradient
+          // type, so extra arguments are ignored rather than validated.
+          fill = { type: 'gradient' }
         } else if (type === 'pattern') {
           const pattern = typeof args.pattern === 'string' ? args.pattern.trim() : ''
           const foregroundColor =

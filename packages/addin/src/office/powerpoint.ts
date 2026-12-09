@@ -6,13 +6,17 @@
 // slides hold shapes, shapes hold text frames or tables — and several things the
 // other hosts take for granted simply do not exist:
 //
-//   * No OOXML. Snapshot/restore is text + geometry + font, best effort.
-//   * No speaker notes, slide reordering (via the API this adapter targets),
-//     animations, transitions, comments, or master/layout editing.
+//   * No OOXML. Snapshot/restore is text + geometry + font + slide order, best
+//     effort.
+//   * No speaker notes, animations, transitions, comments, or master/layout
+//     editing.
+//   * `Slide.moveTo` (1.8) reorders slides, but an insert still only appends, so
+//     a slide cannot be created in the middle.
 //   * No "add picture". `ShapeFill.setImage` can fill a shape with an image, so
 //     `addImage` creates a picture-filled rectangle rather than a native picture.
-//   * No gradient-stop or paragraph-spacing API. Those edits are refused with a
-//     message rather than applied as a no-op.
+//   * No gradient-stop or paragraph-spacing API. A gradient request applies a
+//     linear gradient type; paragraph spacing is refused with a message rather
+//     than applied as a no-op.
 //
 // Requirement sets are checked at runtime so an older Office gets a clear
 // refusal instead of a raw `InvalidArgument`. The mapping for every operation is
@@ -48,13 +52,13 @@ import {
   layoutTypeFor,
   needsFont18,
   needsParagraphProps,
+  POINTS_PER_INCH,
   pptAlignment,
   resolveBackground,
   resolveColor,
   resolveGeometry,
   resolveSlideLayout,
   stripDataUrl,
-  UNSUPPORTED_SLIDE_FORMATTING_KEYS,
   type ResolvedBackground,
   type ResolvedGeometry,
 } from './powerpointFormat'
@@ -71,6 +75,11 @@ const MAX_SEARCH_HITS = 400
 
 /** PowerPoint refuses tables larger than 75 × 75. */
 const MAX_TABLE_SIDE = 75
+
+/** Slide dimensions Office accepts. The lower bound keeps a typo ("0.2 inches")
+ *  from collapsing the deck; the upper is PowerPoint's own ceiling. */
+const MIN_SLIDE_INCHES = 1
+const MAX_SLIDE_INCHES = 56
 
 /** A deck larger than this is not worth snapshotting. */
 const MAX_SNAPSHOT_SHAPES = 2_000
@@ -100,14 +109,19 @@ export const REQUIREMENTS = {
   hyperlinks: '1.10',
   duplicate: '1.10',
   level: '1.10',
+  move: '1.8',
+  pageSetup: '1.10',
 } as const
 
 /** Which write tool needs which requirement, for the tool catalog. */
 export const POWERPOINT_TOOL_REQUIREMENTS: Record<string, string> = {
   set_shape_text: REQUIREMENTS.text,
+  set_table_cell_text: REQUIREMENTS.tables,
   add_slide: REQUIREMENTS.shapes,
   delete_slides: REQUIREMENTS.slides,
   duplicate_slide: REQUIREMENTS.duplicate,
+  move_slide: REQUIREMENTS.move,
+  set_slide_size: REQUIREMENTS.pageSetup,
   add_text_box: REQUIREMENTS.text,
   add_shape: REQUIREMENTS.text,
   add_image: REQUIREMENTS.tables,
@@ -799,13 +813,14 @@ export class PowerPointAdapter implements HostAdapter {
   }
 
   /**
-   * Best-effort snapshot: per-slide shape text (and table values), geometry, and
-   * the font/paragraph properties Office.js can read.
+   * Best-effort snapshot: per-slide shape text (and table values), geometry, the
+   * font/paragraph properties Office.js can read, and the deck's slide order.
    *
    * PowerPoint gives an add-in no OOXML, no picture bytes, and no way to
    * enumerate everything a shape carries, so this is deliberately partial:
    * restore puts text, table values, geometry, font and paragraph alignment /
-   * bullet / level back, and deletes slides and shapes the run appended, but it
+   * bullet / level back, restores the slide order (via `moveTo`, 1.8), and
+   * deletes slides and shapes the run appended, but it
    * cannot bring back a deleted shape or slide, and cannot restore table-cell
    * formatting, underline styles beyond single/none, fills, lines, images,
    * hyperlinks, alt text, backgrounds, z-order, or layout changes. The pane's
@@ -888,6 +903,10 @@ export class PowerPointAdapter implements HostAdapter {
       const data = {
         kind: 'slides' as const,
         shapeCount,
+        /** Deck order at snapshot time, by slide id. Restoring `slides` text by
+         *  id is not enough — a run that reordered slides leaves every id in
+         *  place but in the wrong position. */
+        order: saved.map((slide) => slide.id),
         slides: saved,
       }
       return {
@@ -928,12 +947,50 @@ export class PowerPointAdapter implements HostAdapter {
         if (!savedIds.has(current[i].id)) current[i].delete()
       }
 
+      // Flush the deletions before reordering: `moveTo` positions are computed
+      // against the live collection, which still contains the run's slides until
+      // a sync.
+      await context.sync()
+
+      // Restore the slide ORDER the snapshot captured. `moveTo` (1.8) takes the
+      // final zero-based index and shifts the slides in between, so replaying
+      // the saved order left to right reconstructs it. On a build without 1.8
+      // the text restore still runs; only the order is left as the run left it.
+      const savedOrder = (data.order ?? data.slides.map((s) => s.id)).filter((id) =>
+        savedIds.has(id),
+      )
+      if (supportsPowerPointApi(REQUIREMENTS.move) && savedOrder.length > 1) {
+        slides.load('items/id')
+        await context.sync()
+        const live = slides.items
+        const byId = new Map(live.map((slide) => [slide.id, slide]))
+        // Simulate each move locally so the queued targets match what PowerPoint
+        // will compute as it applies them in order.
+        const working = live.map((slide) => slide.id)
+        for (let i = 0; i < savedOrder.length; i++) {
+          const id = savedOrder[i]
+          const from = working.indexOf(id)
+          if (from < 0 || from === i) continue
+          const slide = byId.get(id)
+          if (!slide) continue
+          slide.moveTo(i)
+          working.splice(from, 1)
+          working.splice(i, 0, id)
+        }
+        await context.sync()
+      }
+
+      // Re-read after any reorder so shape restore addresses the final order.
+      slides.load('items/id')
+      await context.sync()
+      const ordered = slides.items
+
       const canText = supportsPowerPointApi(REQUIREMENTS.text)
       const canFont18 = supportsPowerPointApi(REQUIREMENTS.fonts)
       const canLevel = supportsPowerPointApi(REQUIREMENTS.level)
 
       for (const savedSlide of data.slides) {
-        const slide = current.find((s) => s.id === savedSlide.id)
+        const slide = ordered.find((s) => s.id === savedSlide.id)
         if (!slide) continue // the run deleted it; there is no way to recreate a slide's contents
         const shapes = slide.shapes
         shapes.load('items/type')
@@ -1312,6 +1369,50 @@ async function planOne(
       }
     }
 
+    case 'setTableCellText': {
+      const guard = requireSet(REQUIREMENTS.tables, 'Editing table text')
+      if (guard) return { error: guard }
+      const slide = slideAt(slides, edit.slide, 'setTableCellText')
+      if (isError(slide)) return slide
+      const shape = await shapeAt(context, slide, edit.shape, 'setTableCellText')
+      if (isError(shape)) return shape
+      if (String(shape.type) !== 'Table') {
+        return {
+          error: `Shape ${edit.shape} on slide ${edit.slide} is not a table, so it has no cells. Use set_shape_text for a text frame, or add_table to insert a table.`,
+        }
+      }
+      const table = shape.getTable()
+      table.load('rowCount,columnCount')
+      await context.sync()
+      const rowCount = table.rowCount ?? 0
+      const columnCount = table.columnCount ?? 0
+      const row = Number(edit.row)
+      const col = Number(edit.col)
+      if (!Number.isInteger(row) || row < 0 || row >= rowCount) {
+        return {
+          error: `Row ${String(edit.row)} does not exist — the table on slide ${edit.slide}, shape ${edit.shape} has ${rowCount} row${rowCount === 1 ? '' : 's'} (0–${rowCount - 1}).`,
+        }
+      }
+      if (!Number.isInteger(col) || col < 0 || col >= columnCount) {
+        return {
+          error: `Column ${String(edit.col)} does not exist — the table on slide ${edit.slide}, shape ${edit.shape} has ${columnCount} column${columnCount === 1 ? '' : 's'} (0–${columnCount - 1}).`,
+        }
+      }
+      const cell = table.getCellOrNullObject(row, col)
+      await context.sync()
+      if (cell.isNullObject) {
+        return {
+          error: `Cell ${row},${col} on slide ${edit.slide}, shape ${edit.shape} is part of a merged area or cannot be written. Edit the top-left cell of the merged area instead.`,
+        }
+      }
+      return {
+        summary: `set cell ${row},${col} of the table on slide ${edit.slide}`,
+        apply: () => {
+          cell.text = edit.text
+        },
+      }
+    }
+
     case 'addSlide': {
       const guard = requireSet(REQUIREMENTS.shapes, 'Adding a slide')
       if (guard) return { error: guard }
@@ -1422,6 +1523,65 @@ async function planOne(
             targetSlideId: slide.id,
             formatting: 'KeepSourceFormatting',
           })
+        },
+      }
+    }
+
+    case 'moveSlide': {
+      const guard = requireSet(REQUIREMENTS.move, 'Moving a slide')
+      if (guard) return { error: guard }
+      const slide = slideAt(slides, edit.slide, 'moveSlide')
+      if (isError(slide)) return slide
+      const to = Number(edit.to)
+      if (!Number.isInteger(to) || to < 0) {
+        return { error: 'moveSlide needs a target position (zero-based) as "to".' }
+      }
+      if (to >= slides.length) {
+        return {
+          error: `Position ${to} does not exist — the deck has ${slides.length} slide${slides.length === 1 ? '' : 's'} (0–${slides.length - 1}). "to" is the final zero-based position.`,
+        }
+      }
+      if (to === Number(edit.slide)) {
+        return {
+          summary: `left slide ${to} where it is`,
+          apply: () => {},
+        }
+      }
+      return {
+        summary: `moved slide ${edit.slide} to position ${to}`,
+        apply: () => {
+          // `moveTo` takes the final zero-based index; later slides close the gap.
+          slide.moveTo(to)
+        },
+      }
+    }
+
+    case 'setSlideSize': {
+      const guard = requireSet(REQUIREMENTS.pageSetup, 'Setting the slide size')
+      if (guard) return { error: guard }
+      const width = Number(edit.width)
+      const height = Number(edit.height)
+      for (const [name, value] of [
+        ['width', width],
+        ['height', height],
+      ] as const) {
+        if (!Number.isFinite(value)) {
+          return { error: `setSlideSize needs a numeric ${name} in inches.` }
+        }
+        if (value < MIN_SLIDE_INCHES || value > MAX_SLIDE_INCHES) {
+          return {
+            error: `Slide ${name} must be between ${MIN_SLIDE_INCHES} and ${MAX_SLIDE_INCHES} inches (asked for ${value}).`,
+          }
+        }
+      }
+      return {
+        summary: `set the slide size to ${width} × ${height} in`,
+        apply: () => {
+          const pageSetup = context.presentation.pageSetup
+          // The protocol is inches because that is what a human reads; Office.js
+          // is points. Convert in exactly one place, as geometry does.
+          pageSetup.slideWidth = Math.round(width * POINTS_PER_INCH * 100) / 100
+          pageSetup.slideHeight = Math.round(height * POINTS_PER_INCH * 100) / 100
         },
       }
     }
@@ -1558,14 +1718,6 @@ async function planOne(
     case 'formatSlideText': {
       const guard = requireSet(REQUIREMENTS.text, 'Formatting slide text')
       if (guard) return { error: guard }
-      const unsettable = UNSUPPORTED_SLIDE_FORMATTING_KEYS.filter(
-        (key) => (edit.formatting as Record<string, unknown>)[key] !== undefined,
-      )
-      if (unsettable.length > 0) {
-        return {
-          error: `PowerPoint's API cannot set ${unsettable.join(', ')}. Nothing was changed — adjust the text in PowerPoint, or ask for properties PowerPoint supports.`,
-        }
-      }
       if (needsFont18(edit.formatting)) {
         const fontGuard = requireSet(REQUIREMENTS.fonts, 'That font attribute')
         if (fontGuard) return { error: fontGuard }
@@ -1814,6 +1966,8 @@ interface SnapshotShape {
 interface SnapshotSlidesData {
   kind: string
   shapeCount: number
+  /** Slide ids in deck order. Optional for snapshots taken before it was added. */
+  order?: string[]
   slides: Array<{ index: number; id: string; shapes: SnapshotShape[] }>
 }
 

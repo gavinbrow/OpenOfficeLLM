@@ -320,19 +320,88 @@ describe('PowerPointAdapter.applyEdits', () => {
     expect(state.slides[0].shapes[1].font.italic).toBeUndefined()
   })
 
-  it('refuses formatting PowerPoint cannot set instead of silently dropping it', async () => {
+  it('rejects a non-table shape and an out-of-range cell', async () => {
+    installPowerPointMock({
+      slides: [{ title: 'Data', shapes: [{ table: [['a', 'b']] }] }],
+    })
+    const adapter = new PowerPointAdapter()
+
+    // Shape 0 is the title placeholder, not a table.
+    const notTable = await adapter.applyEdits([
+      { kind: 'setTableCellText', slide: 0, shape: 0, row: 0, col: 0, text: 'x' },
+    ])
+    expect(notTable.ok).toBe(false)
+    expect(notTable.summary).toContain('is not a table')
+
+    const badRow = await adapter.applyEdits([
+      { kind: 'setTableCellText', slide: 0, shape: 1, row: 5, col: 0, text: 'x' },
+    ])
+    expect(badRow.ok).toBe(false)
+    expect(badRow.summary).toContain('Row 5 does not exist')
+
+    const badCol = await adapter.applyEdits([
+      { kind: 'setTableCellText', slide: 0, shape: 1, row: 0, col: 9, text: 'x' },
+    ])
+    expect(badCol.ok).toBe(false)
+    expect(badCol.summary).toContain('Column 9 does not exist')
+  })
+
+  it('writes one table cell without touching its neighbours', async () => {
+    const state = installPowerPointMock({
+      slides: [{ title: 'Data', shapes: [{ table: [['North', '1200']] }] }],
+    })
+    const result = await new PowerPointAdapter().applyEdits([
+      { kind: 'setTableCellText', slide: 0, shape: 1, row: 0, col: 1, text: '1450' },
+    ])
+    expect(result.ok).toBe(true)
+    expect(state.slides[0].shapes[1].table?.values).toEqual([['North', '1450']])
+  })
+
+  it('moves a slide to its final position', async () => {
     const state = installPowerPointMock({ slides: deck() })
     const result = await new PowerPointAdapter().applyEdits([
-      {
-        kind: 'formatSlideText',
-        target: { kind: 'slide', slide: 0 },
-        formatting: { bold: true, lineSpacing: 24 },
-      },
+      { kind: 'moveSlide', slide: 0, to: 1 },
     ])
-    expect(result.ok).toBe(false)
-    expect(result.summary).toContain('cannot set lineSpacing')
-    // The refusal happened during validation, so the bold never landed either.
-    expect(state.slides[0].shapes[1].font.bold).toBeUndefined()
+    expect(result.ok).toBe(true)
+    expect(state.slides.map((s) => s.shapes[0].text)).toEqual(['Risks', 'Quarterly Review'])
+    expect(state.moves).toEqual([{ id: 'slide-1', to: 1 }])
+  })
+
+  it('rejects an out-of-range move and changes nothing', async () => {
+    const state = installPowerPointMock({ slides: deck() })
+    const adapter = new PowerPointAdapter()
+    const from = await adapter.applyEdits([{ kind: 'moveSlide', slide: 9, to: 0 }])
+    expect(from.ok).toBe(false)
+    expect(from.summary).toContain('does not exist')
+
+    const to = await adapter.applyEdits([{ kind: 'moveSlide', slide: 0, to: 9 }])
+    expect(to.ok).toBe(false)
+    expect(to.summary).toContain('Position 9 does not exist')
+    expect(state.slides.map((s) => s.shapes[0].text)).toEqual(['Quarterly Review', 'Risks'])
+  })
+
+  it('sets the slide size, converting inches to points', async () => {
+    const state = installPowerPointMock({ slides: deck() })
+    const result = await new PowerPointAdapter().applyEdits([
+      { kind: 'setSlideSize', width: 13.333, height: 7.5 },
+    ])
+    expect(result.ok).toBe(true)
+    expect(state.pageSize.width).toBeCloseTo(959.98, 1)
+    expect(state.pageSize.height).toBe(540)
+  })
+
+  it('refuses a slide size outside sane bounds', async () => {
+    const state = installPowerPointMock({ slides: deck() })
+    const adapter = new PowerPointAdapter()
+    for (const size of [
+      { width: 0.5, height: 7.5 },
+      { width: 13.333, height: 60 },
+    ]) {
+      const result = await adapter.applyEdits([{ kind: 'setSlideSize', ...size }])
+      expect(result.ok).toBe(false)
+      expect(result.summary).toContain('between 1 and 56 inches')
+    }
+    expect(state.pageSize).toEqual({ width: 960, height: 540 })
   })
 
   it('formats table cell text', async () => {
@@ -495,6 +564,30 @@ describe('PowerPointAdapter capability gating', () => {
     expect(result.summary).toContain('PowerPointApi 1.8')
   })
 
+  it('refuses move, slide size and table-cell edits on builds that lack them', async () => {
+    const state = installPowerPointMock({ slides: deck(), requirementVersion: '1.6' })
+    const adapter = new PowerPointAdapter()
+
+    const move = await adapter.applyEdits([{ kind: 'moveSlide', slide: 0, to: 1 }])
+    expect(move.ok).toBe(false)
+    expect(move.summary).toContain('PowerPointApi 1.8')
+
+    const size = await adapter.applyEdits([{ kind: 'setSlideSize', width: 13.333, height: 7.5 }])
+    expect(size.ok).toBe(false)
+    expect(size.summary).toContain('PowerPointApi 1.10')
+
+    await installPowerPointMock({
+      slides: [{ title: 'Data', shapes: [{ table: [['a']] }] }],
+      requirementVersion: '1.6',
+    })
+    const cell = await adapter.applyEdits([
+      { kind: 'setTableCellText', slide: 0, shape: 1, row: 0, col: 0, text: 'x' },
+    ])
+    expect(cell.ok).toBe(false)
+    expect(cell.summary).toContain('PowerPointApi 1.8')
+    expect(state.pageSize).toEqual({ width: 960, height: 540 })
+  })
+
   it('advertises only the tools the build can run', () => {
     installPowerPointMock({ slides: deck(), requirementVersion: '1.4' })
     const old = toolCatalog('powerpoint', true).map((t) => t.name)
@@ -509,7 +602,11 @@ describe('PowerPointAdapter capability gating', () => {
     expect(old).not.toContain('add_slide_hyperlink')
     expect(old).not.toContain('add_image')
     expect(old).not.toContain('add_table')
+    expect(old).not.toContain('move_slide')
+    expect(old).not.toContain('set_slide_size')
+    expect(old).not.toContain('set_table_cell_text')
     expect(isWriteTool('set_shape_text')).toBe(true)
+    expect(isWriteTool('move_slide')).toBe(true)
     expect(isWriteTool('read_slide')).toBe(false)
 
     installPowerPointMock({ slides: deck(), requirementVersion: '1.10' })
@@ -521,9 +618,12 @@ describe('PowerPointAdapter capability gating', () => {
       'search_document',
       'read_formatting',
       'set_shape_text',
+      'set_table_cell_text',
       'add_slide',
       'delete_slides',
       'duplicate_slide',
+      'move_slide',
+      'set_slide_size',
       'add_text_box',
       'add_shape',
       'add_image',
@@ -649,6 +749,20 @@ describe('PowerPointAdapter snapshot/restore', () => {
     await adapter.restore(snap)
     // The copy is removed by id; the original B is not mistaken for it.
     expect(state.slides.map((s) => s.shapes[0].text)).toEqual(['A', 'B'])
+  })
+
+  it('restores the slide order when a run reordered the deck', async () => {
+    const state = installPowerPointMock({
+      slides: [{ title: 'A' }, { title: 'B' }, { title: 'C' }],
+    })
+    const adapter = new PowerPointAdapter()
+    const snap = await adapter.snapshot()
+
+    await adapter.applyEdits([{ kind: 'moveSlide', slide: 2, to: 0 }])
+    expect(state.slides.map((s) => s.shapes[0].text)).toEqual(['C', 'A', 'B'])
+
+    await adapter.restore(snap)
+    expect(state.slides.map((s) => s.shapes[0].text)).toEqual(['A', 'B', 'C'])
   })
 
   it('refuses a snapshot it cannot understand', async () => {

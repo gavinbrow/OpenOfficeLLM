@@ -63,7 +63,7 @@ function describeSlideFill(fill: SlideBackgroundFill): string {
     case 'solid':
       return `solid ${fill.color}`
     case 'gradient':
-      return `gradient (${fill.stops.length} stop${fill.stops.length === 1 ? '' : 's'})`
+      return 'gradient'
     case 'pattern':
       return `pattern ${fill.pattern}`
     case 'picture':
@@ -128,6 +128,10 @@ function previewOf(edit: Edit): string {
     // ── PowerPoint ──
     case 'setShapeText':
       return `Slide ${edit.slide + 1}, shape ${edit.shape + 1}: ${edit.text}`
+    case 'setTableCellText':
+      return `Slide ${edit.slide + 1}, shape ${edit.shape + 1}, cell ${edit.row + 1},${
+        edit.col + 1
+      }: ${edit.text}`
     case 'addSlide': {
       const heading = edit.title ? `New slide “${edit.title}”` : 'New slide'
       return edit.body ? `${heading}\n${edit.body}` : heading
@@ -138,6 +142,10 @@ function previewOf(edit: Edit): string {
         .join(', ')}`
     case 'duplicateSlide':
       return `Duplicate slide ${edit.slide + 1}`
+    case 'moveSlide':
+      return `Move slide ${edit.slide + 1} to position ${edit.to + 1}`
+    case 'setSlideSize':
+      return `Slide size: ${edit.width} × ${edit.height} in`
     case 'addTextBox':
       return `Text box on slide ${edit.slide + 1}: ${edit.text}`
     case 'addShape':

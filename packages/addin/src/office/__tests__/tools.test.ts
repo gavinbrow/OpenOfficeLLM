@@ -610,9 +610,12 @@ describe('PowerPoint tool pack', () => {
       'search_document',
       'read_formatting',
       'set_shape_text',
+      'set_table_cell_text',
       'add_slide',
       'delete_slides',
       'duplicate_slide',
+      'move_slide',
+      'set_slide_size',
       'add_text_box',
       'add_shape',
       'add_image',
@@ -813,8 +816,9 @@ describe('PowerPoint tool pack', () => {
     expect(edit).toMatchObject({ target: { kind: 'search', search: 'budget' } })
   })
 
-  // PowerPoint's API has no paragraph spacing. Reporting it beats pretending the
-  // request worked, and the rest of the formatting still applies.
+  // PowerPoint's API has no paragraph spacing, and the protocol no longer
+  // pretends otherwise: an undeclared property is reported as unknown while the
+  // rest of the formatting still applies.
   it('names a property PowerPoint cannot set while staging the rest', async () => {
     const { out, edit } = await stagePpt('format_slide_text', {
       slide: 0,
@@ -830,6 +834,52 @@ describe('PowerPoint tool pack', () => {
     const { out } = await stagePpt('format_slide_text', { slide: 0, lineSpacing: 24 })
     expect(out.isError).toBe(true)
     expect(out.content).toContain('Nothing was changed')
+  })
+
+  it('stages a table cell write', async () => {
+    const { edit } = await stagePpt('set_table_cell_text', {
+      slide: 1,
+      shape: 2,
+      row: 0,
+      col: 3,
+      text: '1,450',
+    })
+    expect(edit).toEqual({
+      kind: 'setTableCellText',
+      slide: 1,
+      shape: 2,
+      row: 0,
+      col: 3,
+      text: '1,450',
+    })
+  })
+
+  it('requires whole cell indices and text', async () => {
+    expect(
+      (await stagePpt('set_table_cell_text', { slide: 0, shape: 1, col: 0, text: 'x' })).out,
+    ).toMatchObject({ isError: true })
+    expect(
+      (await stagePpt('set_table_cell_text', { slide: 0, shape: 1, row: -1, col: 0, text: 'x' }))
+        .out.isError,
+    ).toBe(true)
+    expect(
+      (await stagePpt('set_table_cell_text', { slide: 0, shape: 1, row: 0, col: 0 })).out.isError,
+    ).toBe(true)
+  })
+
+  it('stages a slide move with a final position', async () => {
+    const { edit } = await stagePpt('move_slide', { slide: 2, to: 0 })
+    expect(edit).toEqual({ kind: 'moveSlide', slide: 2, to: 0 })
+    expect((await stagePpt('move_slide', { slide: 2 })).out.isError).toBe(true)
+    expect((await stagePpt('move_slide', { slide: 2, to: -1 })).out.isError).toBe(true)
+  })
+
+  it('stages a slide size', async () => {
+    const { edit } = await stagePpt('set_slide_size', { width: 13.333, height: 7.5 })
+    expect(edit).toEqual({ kind: 'setSlideSize', width: 13.333, height: 7.5 })
+    expect((await stagePpt('set_slide_size', { width: 'wide', height: 7.5 })).out.isError).toBe(
+      true,
+    )
   })
 
   it('stages alt text and a hyperlink', async () => {
@@ -868,9 +918,12 @@ describe('PowerPoint tool pack', () => {
   it('counts the new PowerPoint tools as writes', () => {
     for (const tool of [
       'set_shape_text',
+      'set_table_cell_text',
       'add_slide',
       'delete_slides',
       'duplicate_slide',
+      'move_slide',
+      'set_slide_size',
       'add_text_box',
       'add_shape',
       'add_image',

@@ -274,6 +274,17 @@ export type Edit =
   // indices are zero-based positions in the slide's shape collection (Office.js
   // z-order), not shape names, which are neither stable nor guaranteed unique.
   | { kind: 'setShapeText'; slide: number; shape: number; text: string }
+  /** Rewrite one cell of a table shape. `row` and `col` are ZERO-BASED cell
+   *  indices. PowerPoint edits table text through the table object, never
+   *  through the shape's text frame. */
+  | {
+      kind: 'setTableCellText'
+      slide: number
+      shape: number
+      row: number
+      col: number
+      text: string
+    }
   | {
       kind: 'addSlide'
       layout?: SlideLayout
@@ -282,6 +293,13 @@ export type Edit =
     }
   | { kind: 'deleteSlides'; slides: number[] }
   | { kind: 'duplicateSlide'; slide: number }
+  /** Reorder one slide. Both indices are ZERO-BASED; `to` is the FINAL position
+   *  the slide should occupy, so moving slide 0 to 2 in a three-slide deck puts
+   *  it last. Later slides shift to close the gap. */
+  | { kind: 'moveSlide'; slide: number; to: number }
+  /** Set the deck's slide size. Width and height are INCHES, consistent with
+   *  `ShapeGeometry`; the adapter converts to points (PowerPoint's unit). */
+  | { kind: 'setSlideSize'; width: number; height: number }
   | { kind: 'addTextBox'; slide: number; text: string; geometry?: ShapeGeometry }
   | {
       kind: 'addShape'
@@ -298,7 +316,8 @@ export type Edit =
       slide: number
       /** Base64 image bytes, WITHOUT a `data:` URL prefix. */
       data: string
-      /** Defaults to image/png when omitted. */
+      /** Accepted for caller clarity; PowerPoint sniffs the image format from
+       *  the bytes, so this is never sent to the API. */
       mimeType?: string
       geometry?: ShapeGeometry
       altText?: string
@@ -404,10 +423,12 @@ export interface PageSetup {
 // PowerPoint's object model is shallower than Word's: slides hold shapes,
 // shapes hold text frames or tables. These types describe the subset Office.js
 // actually exposes. Everything deliberately absent is listed here so the host
-// prompt can be honest about it: speaker notes, slide reordering, animations,
-// transitions, and master/layout editing have no API (see the plan's capability
-// matrix). "Not supported" is a fact to tell the model, never something to
-// fake with a destructive export/delete/reinsert dance.
+// prompt can be honest about it: speaker notes, animations, transitions,
+// master/layout editing and comments have no API (see the plan's capability
+// matrix). Slide reordering (`Slide.moveTo`, PowerPointApi 1.8) and slide size
+// (`PageSetup.slideWidth/slideHeight`, 1.10) DO exist and are modelled above.
+// "Not supported" is a fact to tell the model, never something to fake with a
+// destructive export/delete/reinsert dance.
 
 /** What a slide text operation applies to.
  *
@@ -434,9 +455,12 @@ export type SlideTextTarget =
  * Character- and paragraph-level formatting PowerPoint can actually set.
  *
  * This is deliberately NOT Word's `TextFormatting`: there are no named styles,
- * no highlight colour, and no outline levels. Every field is optional and an
- * omitted field is left alone — a formatter that cleared unmentioned properties
- * would wipe a deck's design on the first bold request.
+ * no highlight colour, no bullet-glyph setter, and no paragraph spacing or
+ * indent setter (PowerPoint's `ParagraphFormat` exposes only alignment and
+ * indent level). Fields the API cannot honour are not declared at all, so the
+ * protocol never promises them. Every field is optional and an omitted field is
+ * left alone — a formatter that cleared unmentioned properties would wipe a
+ * deck's design on the first bold request.
  */
 export interface SlideTextFormatting {
   // Character
@@ -457,20 +481,11 @@ export interface SlideTextFormatting {
 
   // Paragraph
   alignment?: TextAlignment
-  /** `true` adds a bullet, `false` removes it. */
+  /** `true` adds a bullet, `false` removes it. PowerPoint exposes only bullet
+   *  visibility — the glyph itself has no setter. */
   bullet?: boolean
-  /** Bullet glyph, e.g. "•" or "–". Ignored when `bullet` is false. */
-  bulletCharacter?: string
-  /** Outline level within the placeholder, 0–8. */
+  /** Outline level within the placeholder, 0–8 (maps to `indentLevel`, 1.10). */
   level?: number
-  /** Points between lines. */
-  lineSpacing?: number
-  /** Points of space before/after the paragraph. */
-  spaceBefore?: number
-  spaceAfter?: number
-  /** Points of indent. */
-  leftIndent?: number
-  rightIndent?: number
 }
 
 /** Built-in slide layout, named semantically. The adapter resolves these to the
@@ -515,18 +530,15 @@ export interface ShapeGeometry {
   height?: number
 }
 
-export interface SlideGradientStop {
-  /** `#RRGGBB` or a colour name. */
-  color: string
-  /** 0–100. */
-  position: number
-}
-
 /** A slide background fill. PowerPoint 1.10 exposes the background fill API;
- *  older builds refuse the edit rather than silently doing nothing. */
+ *  older builds refuse the edit rather than silently doing nothing.
+ *
+ *  `gradient` carries no stops or angle on purpose: `setGradientFill` only
+ *  chooses a gradient *type*, so the adapter applies its linear gradient and
+ *  the summary says the theme colours are what the deck already has. */
 export type SlideBackgroundFill =
   | { type: 'solid'; color: string }
-  | { type: 'gradient'; stops: SlideGradientStop[]; angle?: number }
+  | { type: 'gradient' }
   | {
       type: 'pattern'
       /** Pattern name as PowerPoint's pattern-fill vocabulary, e.g. "percent50". */
@@ -538,6 +550,8 @@ export type SlideBackgroundFill =
       type: 'picture'
       /** Base64 image bytes, WITHOUT a `data:` URL prefix. */
       data: string
+      /** Accepted for caller clarity; PowerPoint sniffs the image format from
+       *  the bytes, so this is never sent to the API. */
       mimeType?: string
     }
 

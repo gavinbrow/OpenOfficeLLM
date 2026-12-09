@@ -255,15 +255,15 @@ npm run uninstall
 PowerPoint is a full host, not a read-only viewer. In a deck the pane can read
 the selection, the current slide or the whole presentation (including tables and
 an outline of slide titles), search the deck, and write: replace or set shape
-text, add / delete / duplicate slides, add text boxes, shapes, images, tables
-and hyperlinks, format text and paragraphs, change a slide background, set alt
-text, move, resize or delete shapes, and change the slide size. Propose, Direct
-and Agentic modes work exactly as they do in Word and Excel, with the same
-"Revert run" safety net.
+text, edit table cell text, add / delete / duplicate / reorder slides, change the
+slide size, add text boxes, shapes, images, tables and hyperlinks, format text
+and paragraphs, change a slide background, set alt text, and move, resize or
+delete shapes. Propose, Direct and Agentic modes work exactly as they do in Word
+and Excel, with the same "Revert run" safety net.
 
 Capabilities are gated at runtime with `isSetSupported('PowerPointApi', …)`, so
 an older Office build gets a smaller but working tool set instead of buttons
-that fail.
+that fail. Slide reordering needs PowerPointApi 1.8 and slide sizing 1.10.
 
 ### What PowerPoint's API cannot do
 
@@ -272,15 +272,16 @@ faked. The assistant will tell you it cannot do them:
 
 - **Speaker notes** — no API at all (open request
   [office-js#3269](https://github.com/OfficeDev/office-js/issues/3269)).
-- **Slide reordering** — there is no move API. Export/delete/reinsert would be
-  destructive, so it is deliberately not offered.
 - **Animations and transitions**, and **master/layout editing** — no public API.
 - **Comments** in PowerPoint.
+- **Gradient stops and angles**, and **paragraph spacing / indents** — the
+  formatting API has no setters. A gradient request applies a linear gradient
+  using the theme colours; spacing requests are refused rather than ignored.
 
 Snapshots are also weaker than in the other hosts: PowerPoint exposes no OOXML
-access, so "Revert run" restores slide text and shape geometry/formatting on a
-best-effort basis. It is a safety net, not a document-level undo — PowerPoint's
-own Ctrl+Z remains the authority for the very last change.
+access, so "Revert run" restores slide text, shape geometry/formatting and slide
+order on a best-effort basis. It is a safety net, not a document-level undo —
+PowerPoint's own Ctrl+Z remains the authority for the very last change.
 
 ## The Chrome extension
 

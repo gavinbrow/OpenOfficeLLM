@@ -154,17 +154,19 @@ the parts Office.js has no API for.
       real deck (selection / current slide / whole deck), propose a rewrite,
       Direct apply, one Ctrl+Z, Agentic run, "Revert run"
 - [~] **Snapshot fidelity** — PowerPoint exposes no OOXML, so `snapshot` /
-  `restore` capture slide text plus shape geometry/formatting and restore
-  best-effort [ADR-005](DECISIONS.md). It cannot bring back something the
-  API cannot read (animations, transitions, layout/master changes); the
-  README says so instead of implying a full document undo.
+  `restore` capture slide text plus shape geometry/formatting and the deck's
+  slide order (restored with `moveTo`) and restore best-effort
+  [ADR-005](DECISIONS.md). It cannot bring back something the API cannot read
+  (animations, transitions, layout/master changes); the README says so instead
+  of implying a full document undo.
 - [ ] **P7.33** Windows smoke pass for the PowerPoint host (the wef registration
       is already host-agnostic, but it has only been exercised on this Mac)
 
 **Impossible with Office.js — will not be implemented** (documented, never
-faked): speaker notes (office-js#3269), slide reordering (no move API;
-export/delete/reinsert is destructive), animations and transitions,
-master/layout editing, and PowerPoint comments.
+faked): speaker notes (office-js#3269), animations and transitions,
+master/layout editing, and PowerPoint comments. Also unsettable by the
+formatting API: gradient stops/angles and paragraph spacing/indents, so the
+protocol does not declare them and the tool layer refuses them.
 
 ---
 

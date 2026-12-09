@@ -931,6 +931,10 @@ export interface PowerPointState {
   ranges: MockPptRangeRecord[]
   /** Table style changes, for the header-row assertion. */
   tableStyles: Array<{ firstRowHighlighted: boolean }>
+  /** Deck slide size in points (PowerPoint's unit). Defaults to 16:9. */
+  pageSize: { width: number; height: number }
+  /** Reorder calls, in the order they were applied. */
+  moves: Array<{ id: string; to: number }>
   nextId: number
   nextSlideId: number
   addSlideCalls: number
@@ -980,6 +984,8 @@ export function installPowerPointMock(
     hyperlinks: [],
     ranges: [],
     tableStyles: [],
+    pageSize: { width: 960, height: 540 },
+    moves: [],
     nextId: 1,
     nextSlideId: 1,
     addSlideCalls: 0,
@@ -1528,6 +1534,16 @@ export function installPowerPointMock(
           name: 'Title and Content',
           type: 'Text',
         },
+        moveTo: (slideIndex: number) => {
+          pending.push(() => {
+            const at = state.slides.indexOf(slideRef)
+            if (at < 0) return
+            const to = Math.max(0, Math.min(slideIndex, state.slides.length - 1))
+            state.slides.splice(at, 1)
+            state.slides.splice(to, 0, slideRef)
+            state.moves.push({ id: slideRef.id, to })
+          })
+        },
         delete: () => {
           pending.push(() => {
             ;(slideRef as { deleted?: boolean }).deleted = true
@@ -1563,6 +1579,21 @@ export function installPowerPointMock(
 
     const presentation = {
       slides: slidesCollection,
+      pageSetup: {
+        load: () => undefined,
+        get slideWidth() {
+          return state.pageSize.width
+        },
+        set slideWidth(v: number) {
+          state.pageSize.width = v
+        },
+        get slideHeight() {
+          return state.pageSize.height
+        },
+        set slideHeight(v: number) {
+          state.pageSize.height = v
+        },
+      },
       slideMasters: {
         load: () => undefined,
         get items() {

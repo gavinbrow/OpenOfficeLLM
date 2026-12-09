@@ -1,7 +1,8 @@
 // The review card summarises every staged edit by kind. PowerPoint added
-// thirteen kinds at once, and an unhandled one renders as an empty preview —
-// the user is asked to approve a change they cannot see. This walks all of
-// them through `previewOf` via the rendered card.
+// thirteen kinds at once, then three more (move, size, table cell), and an
+// unhandled one renders as an empty preview — the user is asked to approve a
+// change they cannot see. This walks all of them through `previewOf` via the
+// rendered card.
 
 import { describe, it, expect, beforeEach } from 'vitest'
 import { render } from '@testing-library/react'
@@ -19,11 +20,20 @@ const CASES: { edit: Edit; expect: string }[] = [
     expect: 'Slide 1, shape 2: Hello',
   },
   {
+    edit: { kind: 'setTableCellText', slide: 2, shape: 1, row: 1, col: 0, text: '1450' },
+    expect: 'Slide 3, shape 2, cell 2,1: 1450',
+  },
+  {
     edit: { kind: 'addSlide', layout: 'titleAndContent', title: 'Intro', body: 'Agenda' },
     expect: 'Intro',
   },
   { edit: { kind: 'deleteSlides', slides: [1, 2] }, expect: 'Delete slides 2, 3' },
   { edit: { kind: 'duplicateSlide', slide: 0 }, expect: 'Duplicate slide 1' },
+  { edit: { kind: 'moveSlide', slide: 2, to: 0 }, expect: 'Move slide 3 to position 1' },
+  {
+    edit: { kind: 'setSlideSize', width: 13.33, height: 7.5 },
+    expect: 'Slide size: 13.33 × 7.5 in',
+  },
   { edit: { kind: 'addTextBox', slide: 2, text: 'Note' }, expect: 'Text box on slide 3: Note' },
   {
     edit: { kind: 'addShape', slide: 0, shapeType: 'roundedRectangle', text: 'Yes' },
