@@ -27,7 +27,7 @@ import type {
   ImportedProviderConfig,
   McpServerConfig,
 } from '@openofficellm/shared'
-import { setSecret, listConfigured } from './secrets.js'
+import { setSecret, listConfigured, isSecretDeleted } from './secrets.js'
 import { logger } from './logging.js'
 import {
   BUILTIN_PROVIDER_IDS,
@@ -585,11 +585,14 @@ export function syncKeysFromOpencode(): string[] {
   }
 
   for (const [rawId, entry] of Object.entries(auth)) {
-    if (!entry || entry.type !== undefined && entry.type !== 'api') continue
+    if (!entry || (entry.type !== undefined && entry.type !== 'api')) continue
     if (!entry.key) continue
     const id = canonicalProviderId(toId(rawId))
     if (!id) continue
     if (existing.has(id)) continue
+    // The user deleted this key deliberately. Restoring it from auth.json on
+    // every start made delete non-functional; the tombstone records intent.
+    if (isSecretDeleted(id)) continue
 
     try {
       setSecret(id, entry.key)

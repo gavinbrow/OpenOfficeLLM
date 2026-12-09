@@ -10,7 +10,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
 import { importFromOpencode, stripJsonComments, syncKeysFromOpencode } from '../opencode-import.js'
-import { getSecret } from '../secrets.js'
+import { getSecret, setSecret, deleteSecret } from '../secrets.js'
 import { resolveSecretsPath } from '../paths.js'
 
 const TMP_DIR = path.join(os.tmpdir(), `ool-opencode-${process.pid}-${Date.now()}`)
@@ -121,7 +121,10 @@ describe('opencode import', () => {
 
   it('keeps Z.ai and Zhipu AI on their own endpoints', () => {
     writeConfig({})
-    writeAuth({ zhipuai: { type: 'api', key: 'k1' }, 'zai-coding-plan': { type: 'api', key: 'k2' } })
+    writeAuth({
+      zhipuai: { type: 'api', key: 'k1' },
+      'zai-coding-plan': { type: 'api', key: 'k2' },
+    })
     const r = importFromOpencode(false)
     expect(r.providers.find((p) => p.id === 'zhipuai')?.baseUrl).toBe(
       'https://open.bigmodel.cn/api/paas/v4',
@@ -210,12 +213,19 @@ describe('stripJsonComments', () => {
 })
 
 describe('syncKeysFromOpencode', () => {
+  const tombstonesPath = () => path.join(path.dirname(resolveSecretsPath()), 'secrets.deleted.json')
+
   beforeEach(() => {
     // Clear the secrets store so each test starts fresh.
     fs.rmSync(resolveSecretsPath(), { force: true })
+    fs.rmSync(tombstonesPath(), { force: true })
     // Redirect opencode data dir to the test fixture so syncKeysFromOpencode
-    // doesn't read the real auth.json on the machine running the tests.
+    // doesn't read the real auth.json on the machine running the tests. HOME
+    // is redirected too: secrets live under the platform app-data dir, which
+    // on macOS is derived from HOME.
     for (const k of ENV_KEYS) saved[k] = process.env[k]
+    saved.HOME = process.env.HOME
+    process.env.HOME = TMP_DIR
     process.env.OPENCODE_DATA_DIR = DATA_DIR
     delete process.env.XDG_DATA_HOME
     delete process.env.APPDATA
@@ -224,10 +234,13 @@ describe('syncKeysFromOpencode', () => {
 
   afterEach(() => {
     fs.rmSync(resolveSecretsPath(), { force: true })
+    fs.rmSync(tombstonesPath(), { force: true })
     for (const k of ENV_KEYS) {
       if (saved[k] === undefined) delete process.env[k]
       else process.env[k] = saved[k]
     }
+    if (saved.HOME === undefined) delete process.env.HOME
+    else process.env.HOME = saved.HOME
   })
 
   it('restores keys from auth.json for providers missing from the secrets store', () => {
@@ -272,5 +285,35 @@ describe('syncKeysFromOpencode', () => {
   it('returns empty when auth.json does not exist', () => {
     const restored = syncKeysFromOpencode()
     expect(restored).toEqual([])
+  })
+
+  it('does not resurrect a key the user deleted', () => {
+    writeAuth({ 'ollama-cloud': { type: 'api', key: 'test-key-ollama-cloud' } })
+    setSecret('ollama-cloud', 'test-key-ollama-cloud')
+    expect(deleteSecret('ollama-cloud')).toBe(true)
+    expect(getSecret('ollama-cloud')).toBeNull()
+
+    // A host start runs the sync; the tombstone must keep the deletion.
+    const restored = syncKeysFromOpencode()
+    expect(restored).not.toContain('ollama-cloud')
+    expect(getSecret('ollama-cloud')).toBeNull()
+
+    // And again on a later start, without relying on in-memory state.
+    expect(syncKeysFromOpencode()).not.toContain('ollama-cloud')
+    expect(getSecret('ollama-cloud')).toBeNull()
+  })
+
+  it('still restores other providers after one key was deleted', () => {
+    writeAuth({
+      'ollama-cloud': { type: 'api', key: 'deleted-key' },
+      lmstudioserver: { type: 'api', key: 'kept-key' },
+    })
+    setSecret('ollama-cloud', 'deleted-key')
+    deleteSecret('ollama-cloud')
+
+    const restored = syncKeysFromOpencode()
+    expect(restored).not.toContain('ollama-cloud')
+    expect(restored).toContain('lmstudioserver')
+    expect(getSecret('lmstudioserver')).toBe('kept-key')
   })
 })

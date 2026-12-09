@@ -233,8 +233,14 @@ export function loadCertMaterial(): CertMaterial {
           },
         ])
         newLeaf.sign(caKey, forge.md.sha256.create())
-        fs.writeFileSync(path.join(certDir(), LEAF_CRT), pki.certificateToPem(newLeaf))
-        fs.writeFileSync(path.join(certDir(), LEAF_KEY), pki.privateKeyToPem(leafKey.privateKey))
+        const leafCrtPath = path.join(certDir(), LEAF_CRT)
+        const leafKeyPath = path.join(certDir(), LEAF_KEY)
+        fs.writeFileSync(leafCrtPath, pki.certificateToPem(newLeaf), { mode: 0o644 })
+        // Same rule as writeMaterial: the leaf key is a private key and must
+        // never be world-readable. writeFileSync's mode does not apply when the
+        // file already exists, so chmod explicitly as well.
+        fs.writeFileSync(leafKeyPath, pki.privateKeyToPem(leafKey.privateKey), { mode: 0o600 })
+        fs.chmodSync(leafKeyPath, 0o600)
         logger.info({ msg: 'leaf cert regenerated' })
         return {
           caPem,

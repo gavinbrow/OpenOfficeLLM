@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import path from 'node:path'
 import crypto from 'node:crypto'
 import os from 'node:os'
 import process from 'node:process'
@@ -77,16 +78,129 @@ function dpapiRun(op: 'protect' | 'unprotect', base64Payload: string): string {
   return out.trim()
 }
 
+// Used only when the key file cannot be written; keeps one run consistent.
+let transientFallbackKey: Buffer | null = null
+
 function getFallbackKey(): Buffer {
   const fromEnv = process.env[FALLBACK_ENV_KEY_ENV]
   if (fromEnv && fromEnv.length >= 32) {
     return Buffer.from(fromEnv, 'utf8').subarray(0, 32)
   }
+  // The fallback key used to be derived from `hostname::username`. That is not
+  // stable: a DHCP/Bonjour rename (`Name` → `Name-2`) changes the hostname and
+  // every stored key becomes undecryptable. Instead, generate 32 random bytes
+  // ONCE and persist them owner-only next to the store.
+  const keyFile = fallbackKeyPath()
+  const persisted = readPersistedFallbackKey(keyFile)
+  if (persisted) return persisted
+
+  const key = crypto.randomBytes(32)
+  let persistedKey = false
+  try {
+    writePrivateFile(keyFile, key.toString('hex'))
+    persistedKey = true
+  } catch (e) {
+    // Losing persistence is bad but not fatal for this run; blobs written now
+    // simply will not decrypt after a restart. The old behaviour was worse:
+    // they stopped decrypting after a hostname change anyway.
+    logger.warn({
+      msg: 'secrets: could not persist fallback key; secrets written this run will not survive a restart',
+      path: keyFile,
+      error: String((e as Error).message ?? e),
+    })
+  }
+  // Only migrate once the new key is on disk: re-encrypting would otherwise
+  // generate a second, different key for the rewritten blobs.
+  if (persistedKey) {
+    migrateLegacyFallbackBlobs(key)
+    return key
+  }
+  // Persistence failed. Keep using the key we just generated for the rest of
+  // this process, so a single run does not produce blobs under two different
+  // keys (which would make even the current session's reads unreliable).
+  transientFallbackKey ??= key
+  return transientFallbackKey
+}
+
+function fallbackKeyPath(): string {
+  return path.join(path.dirname(secretsPath()), 'secrets.key')
+}
+
+function readPersistedFallbackKey(file: string): Buffer | null {
+  try {
+    const text = fs.readFileSync(file, 'utf8').trim()
+    if (/^[0-9a-f]{64}$/i.test(text)) return Buffer.from(text, 'hex')
+    logger.warn({
+      msg: 'secrets: fallback key file is malformed; generating a new key',
+      path: file,
+    })
+    return null
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+      logger.warn({
+        msg: 'secrets: fallback key file unreadable; generating a new key',
+        path: file,
+        error: String((e as Error).message ?? e),
+      })
+    }
+    return null
+  }
+}
+
+/** The pre-persisted-key derivation. Retained only so fallback blobs written by
+ *  an older build can be migrated when they are next read. */
+function legacyFallbackKey(): Buffer {
   const machine = os.hostname() || 'fallback-host'
   const user = os.userInfo().username || 'fallback-user'
-  const seed = `openofficellm::${machine}::${user}`
-  const key = crypto.createHash('sha256').update(seed).digest()
-  return key
+  return crypto.createHash('sha256').update(`openofficellm::${machine}::${user}`).digest()
+}
+
+/** Re-encrypt every legacy `fb:` blob with the persisted key. Runs once per
+ *  (store, key) pair; anything that still fails is left for the on-read
+ *  migration in getSecret(). */
+const migratedLegacyKeys = new Set<string>()
+
+function migrateLegacyFallbackBlobs(key: Buffer): void {
+  const marker = `${fallbackKeyPath()}:${key.toString('hex')}`
+  if (migratedLegacyKeys.has(marker)) return
+  migratedLegacyKeys.add(marker)
+
+  const map = readStore()
+  const legacy = legacyFallbackKey()
+  let migrated = 0
+  for (const [id, blob] of Object.entries(map)) {
+    if (!blob.startsWith(FB_PREFIX)) continue
+    try {
+      const plain = decryptFallbackWithKey(blob, legacy)
+      map[id] = encryptFallback(plain)
+      migrated++
+    } catch {
+      // Already encrypted with the persisted key, or undecryptable either way.
+    }
+  }
+  if (migrated > 0) {
+    writeStore(map)
+    logger.info({ msg: 'secrets: migrated hostname-derived secrets', count: migrated })
+  }
+}
+
+/** Last-resort migration for a store that was not migrated eagerly (the key
+ *  file already existed, or an earlier write failed). Returns the plaintext on
+ *  success, having rewritten the blob with the persisted key. */
+function migrateLegacyBlobOnRead(id: string, blob: string): string | null {
+  if (!blob.startsWith(FB_PREFIX)) return null
+  try {
+    const plain = decryptFallbackWithKey(blob, legacyFallbackKey())
+    const map = readStore()
+    // Do not clobber a value another writer changed while we were decrypting.
+    if (map[id] !== blob) return plain
+    map[id] = encryptFallback(plain)
+    writeStore(map)
+    logger.info({ msg: 'secrets: migrated hostname-derived secret on read', providerId: id })
+    return plain
+  } catch {
+    return null
+  }
 }
 
 function encryptDpapi(plaintext: string): string {
@@ -110,11 +224,14 @@ function encryptFallback(plaintext: string): string {
 }
 
 function decryptFallback(blob: string): string {
+  return decryptFallbackWithKey(blob, getFallbackKey())
+}
+
+function decryptFallbackWithKey(blob: string, key: Buffer): string {
   const parts = blob.split(':')
   if (parts.length !== 4 || parts[0] !== 'fb') {
     throw new Error('malformed fallback secret blob')
   }
-  const key = getFallbackKey()
   const iv = Buffer.from(parts[1], 'base64')
   const tag = Buffer.from(parts[2], 'base64')
   const enc = Buffer.from(parts[3], 'base64')
@@ -144,16 +261,18 @@ function readStore(): SecretMap {
   }
 }
 
-function writeStore(map: SecretMap): void {
+function writePrivateFile(filePath: string, contents: string): void {
   ensureDirs()
-  const p = secretsPath()
-  const tmp = p + '.tmp.' + process.pid
-  fs.writeFileSync(tmp, JSON.stringify(map, null, 2), { encoding: 'utf8', mode: 0o600 })
+  const tmp = filePath + '.tmp.' + process.pid
+  fs.writeFileSync(tmp, contents, { encoding: 'utf8', mode: 0o600 })
+  // writeFileSync's mode only applies when creating; be explicit so an
+  // existing world-readable file is tightened too.
+  fs.chmodSync(tmp, 0o600)
   try {
-    fs.renameSync(tmp, p)
+    fs.renameSync(tmp, filePath)
   } catch (e) {
     try {
-      fs.copyFileSync(tmp, p)
+      fs.copyFileSync(tmp, filePath)
       fs.unlinkSync(tmp)
     } catch {
       try {
@@ -164,6 +283,47 @@ function writeStore(map: SecretMap): void {
       throw e
     }
   }
+  try {
+    fs.chmodSync(filePath, 0o600)
+  } catch {
+    // ignore — writeFileSync already applied 0600 on most platforms
+  }
+}
+
+function writeStore(map: SecretMap): void {
+  writePrivateFile(secretsPath(), JSON.stringify(map, null, 2))
+}
+
+/**
+ * Tombstones for explicitly deleted secret ids.
+ *
+ * `syncKeysFromOpencode()` restores any key that exists in opencode's
+ * auth.json but is missing from the store — which is the right behaviour after
+ * a corrupted store, and the wrong one after the user deliberately deletes a
+ * key. Without a persisted record of the deletion, every host start
+ * resurrected the key. The tombstone is cleared by setSecret().
+ */
+const TOMBSTONE_FILE = 'secrets.deleted.json'
+
+function tombstonesPath(): string {
+  return path.join(path.dirname(secretsPath()), TOMBSTONE_FILE)
+}
+
+function readTombstones(): string[] {
+  try {
+    const raw = fs.readFileSync(tombstonesPath(), 'utf8').trim()
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === 'string') : []
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return []
+    logger.warn({ msg: 'secrets tombstones unreadable, ignoring', error: String(e) })
+    return []
+  }
+}
+
+function writeTombstones(ids: string[]): void {
+  writePrivateFile(tombstonesPath(), JSON.stringify(ids, null, 2))
 }
 
 /**
@@ -210,6 +370,9 @@ export function setSecret(providerId: string, key: string): void {
   const map = readStore()
   map[id] = dpapiAvailable ? encryptDpapi(key) : encryptFallback(key)
   writeStore(map)
+  // The user (or an import) has supplied a key again; the deletion record no
+  // longer describes their intent.
+  clearSecretTombstone(id)
 }
 
 export function getSecret(providerId: string): string | null {
@@ -225,6 +388,10 @@ export function getSecret(providerId: string): string | null {
     decryptCache.set(blob, plain)
     return plain
   } catch (e) {
+    // A blob from an older build may have been encrypted with the
+    // hostname-derived key. Migrate it now rather than reporting "no key".
+    const migrated = migrateLegacyBlobOnRead(id, blob)
+    if (migrated !== null) return migrated
     logger.error({ msg: 'secret decrypt failed', providerId: id, error: String(e) })
     return null
   }
@@ -233,11 +400,34 @@ export function getSecret(providerId: string): string | null {
 export function deleteSecret(providerId: string): boolean {
   const id = providerId.trim()
   if (!id) return false
+  // Record the deletion first: the opencode auth sync restores any key that is
+  // in auth.json but missing from the store, so a plain delete resurrects on
+  // the next host start.
+  const tombstones = readTombstones()
+  if (!tombstones.includes(id)) {
+    writeTombstones([...tombstones, id].sort())
+  }
   const map = readStore()
   if (!(id in map)) return false
   delete map[id]
   writeStore(map)
   return true
+}
+
+/** Ids the user has explicitly deleted; the opencode key sync skips them. */
+export function listDeletedSecrets(): string[] {
+  return readTombstones().sort()
+}
+
+export function isSecretDeleted(providerId: string): boolean {
+  const id = providerId.trim()
+  return id.length > 0 && readTombstones().includes(id)
+}
+
+function clearSecretTombstone(providerId: string): void {
+  const tombstones = readTombstones()
+  if (!tombstones.includes(providerId)) return
+  writeTombstones(tombstones.filter((id) => id !== providerId))
 }
 
 export function listConfigured(): string[] {

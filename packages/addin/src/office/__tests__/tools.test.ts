@@ -246,6 +246,18 @@ describe('format_text targeting', () => {
     expect(edit).toMatchObject({ target: { paragraphs: [2, 3, 4, 5] } })
   })
 
+  // A hallucinated upper bound used to allocate the whole range before the host
+  // saw it, freezing the pane.
+  it('refuses a paragraph range too large to allocate', async () => {
+    const { out, edit } = await stage('format_text', { from: 0, to: 100_000_000, bold: true })
+    expect(edit).toBeUndefined()
+    expect(out.isError).toBe(true)
+    expect(out.content).toContain('at most 1000')
+    // The same bounded parser backs the structural tools.
+    const deleted = await stage('delete_paragraph', { from: 0, to: 100_000_000 })
+    expect(deleted.out.isError).toBe(true)
+  })
+
   it('takes an explicit document scope, under either name', async () => {
     for (const args of [
       { scope: 'document', font: 'Calibri' },

@@ -241,7 +241,10 @@ function buildAnthropicBody(req: ChatRequest, model: string): Record<string, unk
   // not a meaningful shape (the host's prompt builder never puts images
   // there), so any blocks are flattened to their text rather than emitted
   // as multimodal content.
-  const systemText = [systemMessages.map((m) => textOf(m.content)).join('\n'), req.systemPrompt ?? '']
+  const systemText = [
+    systemMessages.map((m) => textOf(m.content)).join('\n'),
+    req.systemPrompt ?? '',
+  ]
     .filter(Boolean)
     .join('\n\n')
   const body: Record<string, unknown> = {
@@ -286,7 +289,11 @@ function toAnthropicMessage(m: ChatMessage): Record<string, unknown> {
     // the synthesized tool_use blocks follow. An empty content string is
     // omitted so we don't emit a spurious empty-text block.
     const content = toAnthropicContent(m.content)
-    const contentBlocks = Array.isArray(content) ? content : content ? [{ type: 'text', text: content }] : []
+    const contentBlocks = Array.isArray(content)
+      ? content
+      : content
+        ? [{ type: 'text', text: content }]
+        : []
     return {
       role: m.role,
       content: [

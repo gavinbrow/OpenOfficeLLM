@@ -353,6 +353,11 @@ export function autostartCommand(): string {
   // is the whole command.
   const exe = process.execPath
   const script = process.argv[1]
+  // This builder emits a Windows command line regardless of the platform the
+  // unit tests run on, so it must use the win32 path dialect explicitly.
+  // path.basename/path.resolve on macOS do not recognise `C:\...`, which made
+  // the dev-case detection and script resolution platform-dependent.
+  const winPath = path.win32
   const quoted = (s: string) => `"${s}"`
   // --background is what makes logon autostart actually stick. Explorer runs
   // this command with no console of its own, so Windows hands the console-
@@ -360,8 +365,8 @@ export function autostartCommand(): string {
   // CTRL_CLOSE_EVENT -> SIGHUP and the host exits. The flag tells the host to
   // re-spawn itself windowless and to stop treating SIGHUP as a shutdown
   // request. See relaunchDetached() in index.ts.
-  if (script && path.basename(exe).toLowerCase().startsWith('node')) {
-    return `${quoted(exe)} ${quoted(path.resolve(script))} --background`
+  if (script && winPath.basename(exe).toLowerCase().startsWith('node')) {
+    return `${quoted(exe)} ${quoted(winPath.resolve(script))} --background`
   }
   return `${quoted(exe)} --background`
 }

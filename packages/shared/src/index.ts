@@ -12,8 +12,7 @@ export type UserRole = 'user' | 'assistant' | 'system' | 'tool'
  *  messages (vision) use an array of these blocks. Every provider adapter
  *  translates from this shape to its native multimodal format. */
 export type ContentBlock =
-  | { type: 'text'; text: string }
-  | { type: 'image'; mimeType: string; data: string }
+  { type: 'text'; text: string } | { type: 'image'; mimeType: string; data: string }
 
 export interface ChatMessage {
   role: UserRole

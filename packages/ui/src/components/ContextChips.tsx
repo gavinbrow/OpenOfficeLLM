@@ -78,7 +78,10 @@ export function ContextChips() {
   }, [scope])
 
   const onScopeChange = (next: ContextScope) => {
-    const key = host === 'excel' ? 'excel' : 'word'
+    // Key by the actual host. The old binary ternary wrote every non-Excel
+    // host into Word's slot — harmless while only Word and Excel existed, a
+    // data bug the moment a third host (browser/PowerPoint) shared this picker.
+    const key = settingsHost(host)
     void save({ ...settings, defaultContext: { ...settings.defaultContext, [key]: next } })
   }
 
@@ -144,8 +147,7 @@ export function ContextChips() {
       )}
 
       {items.map((item) => {
-        const isAttachment =
-          item.kind === 'text-attachment' || item.kind === 'image-attachment'
+        const isAttachment = item.kind === 'text-attachment' || item.kind === 'image-attachment'
         return (
           <span
             key={item.id}
@@ -161,9 +163,7 @@ export function ContextChips() {
             <span className="text-[0.6rem] text-faint">·{item.tokenEstimate}t</span>
             <button
               className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded-full hover:bg-surface-border"
-              onClick={() =>
-                isAttachment ? void removeAttachment(item.id) : remove(item.id)
-              }
+              onClick={() => (isAttachment ? void removeAttachment(item.id) : remove(item.id))}
               aria-label={`Remove ${item.label} from context`}
             >
               <CloseIcon size={10} />

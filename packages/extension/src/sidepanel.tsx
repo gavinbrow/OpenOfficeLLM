@@ -82,7 +82,7 @@ function Panel() {
   }, [tabEpoch])
 
   useEffect(() => {
-    watchColorScheme(() => {
+    return watchColorScheme(() => {
       // The class is applied inside watchColorScheme; this callback exists so a
       // future preference override has somewhere to hook in.
     })

@@ -182,15 +182,25 @@ export function watchTabs(onChange: (changed: boolean) => void): () => void {
 
 /** Follow the browser's colour scheme, applying the class the UI's tokens key
  *  off. The task pane takes this from Office's reported theme; a side panel has
- *  no such signal, so the media query is the whole answer. */
-export function watchColorScheme(onChange: (dark: boolean) => void): void {
-  if (typeof window === 'undefined' || !window.matchMedia) return
+ *  no such signal, so the media query is the whole answer.
+ *
+ *  Returns a cleanup that removes the listener. Without it, React StrictMode's
+ *  double-invoked effects left two listeners running, and every future scheme
+ *  change applied twice. */
+export function watchColorScheme(onChange: (dark: boolean) => void): () => void {
+  if (typeof window === 'undefined' || !window.matchMedia) return () => {}
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
   const apply = (dark: boolean) => {
     _dark = dark
     document.documentElement.classList.toggle('dark', dark)
     onChange(dark)
   }
+  const listener = (e: MediaQueryListEvent) => apply(e.matches)
   apply(mq.matches)
-  mq.addEventListener('change', (e) => apply(e.matches))
+  if (typeof mq.addEventListener === 'function') mq.addEventListener('change', listener)
+  else mq.addListener(listener)
+  return () => {
+    if (typeof mq.removeEventListener === 'function') mq.removeEventListener('change', listener)
+    else mq.removeListener(listener)
+  }
 }

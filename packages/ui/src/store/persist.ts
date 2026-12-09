@@ -8,10 +8,28 @@
 
 const PREFIX = 'openofficellm:'
 
-export function loadPersisted<T>(key: string, fallback: T, validate?: (v: unknown) => v is T): T {
-  if (typeof localStorage === 'undefined') return fallback
+/** The shell's localStorage, or null when there is no window (SSR, a worker)
+ *  or the browser has disabled storage entirely.
+ *
+ *  Deliberately reads `window.localStorage` rather than the bare global: under
+ *  Node ≥22 a global `localStorage` getter can shadow jsdom's, leaving a store
+ *  that silently drops every write in tests. The window property is the one
+ *  the page actually uses. */
+function storage(): Storage | null {
   try {
-    const raw = localStorage.getItem(PREFIX + key)
+    if (typeof window === 'undefined' || !window.localStorage) return null
+    return window.localStorage
+  } catch {
+    // Access itself can throw when storage is blocked by policy.
+    return null
+  }
+}
+
+export function loadPersisted<T>(key: string, fallback: T, validate?: (v: unknown) => v is T): T {
+  const store = storage()
+  if (!store) return fallback
+  try {
+    const raw = store.getItem(PREFIX + key)
     if (!raw) return fallback
     const parsed = JSON.parse(raw) as unknown
     if (validate) {
@@ -23,19 +41,26 @@ export function loadPersisted<T>(key: string, fallback: T, validate?: (v: unknow
   }
 }
 
-export function savePersisted<T>(key: string, value: T): void {
-  if (typeof localStorage === 'undefined') return
+/** Persist a value. Returns false when the write failed — most importantly a
+ *  quota error — so callers that care (chat history) can tell the user instead
+ *  of silently losing their transcript. A missing storage area is not a failure
+ *  the user can act on, so it returns true. */
+export function savePersisted<T>(key: string, value: T): boolean {
+  const store = storage()
+  if (!store) return true
   try {
-    localStorage.setItem(PREFIX + key, JSON.stringify(value))
+    store.setItem(PREFIX + key, JSON.stringify(value))
+    return true
   } catch {
-    // quota or disabled storage — ignore
+    return false
   }
 }
 
 export function removePersisted(key: string): void {
-  if (typeof localStorage === 'undefined') return
+  const store = storage()
+  if (!store) return
   try {
-    localStorage.removeItem(PREFIX + key)
+    store.removeItem(PREFIX + key)
   } catch {
     // ignore
   }

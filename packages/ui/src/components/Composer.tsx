@@ -97,7 +97,11 @@ export function Composer() {
               onChange={(e) => {
                 const files = Array.from(e.target.files ?? [])
                 e.target.value = '' // reset so the same file can be picked again
-                for (const file of files) void handleFileUpload(file)
+                // Serialize the batch, matching the drop zone: N large files
+                // picked at once should not become N concurrent uploads.
+                void (async () => {
+                  for (const file of files) await handleFileUpload(file)
+                })()
               }}
             />
           </label>

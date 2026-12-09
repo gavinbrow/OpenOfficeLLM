@@ -2,7 +2,7 @@ import { OllamaAdapter } from './ollama.js'
 import { OpenAiCompatibleAdapter } from './openai-compatible.js'
 import { OpencodeAdapter } from './opencode.js'
 import type { ProviderAdapter } from './types.js'
-import { registerProvider } from './registry.js'
+import { registerProvider, getProvider } from './registry.js'
 import { logger } from '../logging.js'
 
 interface Probe {
@@ -70,10 +70,19 @@ async function probe(url: string): Promise<boolean> {
 
 export async function discoverProviders(): Promise<ProviderAdapter[]> {
   const found: ProviderAdapter[] = []
+  // Never re-register an id that is already in the registry. Discovery runs on
+  // a 60-second loop, and the adapters it builds use the default local URL —
+  // replacing the user's configured adapter (e.g. a custom Ollama base URL)
+  // with one of those silently discarded their settings every minute.
   const results = await Promise.all(
-    PROBES.map(async (p) => ({ id: p.id, ok: await probe(p.url), factory: p.factory })),
+    PROBES.map(async (p) => ({
+      id: p.id,
+      ok: getProvider(p.id) ? false : await probe(p.url),
+      factory: p.factory,
+    })),
   )
   for (const r of results) {
+    if (getProvider(r.id)) continue
     if (r.ok) {
       const adapter = r.factory()
       registerProvider(adapter)

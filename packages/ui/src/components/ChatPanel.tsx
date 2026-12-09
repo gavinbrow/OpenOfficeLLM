@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useChatStore } from '../store/chatStore'
 import { useSettingsStore } from '../store/settingsStore'
 import { MessageBubble } from './MessageBubble'
@@ -59,7 +59,9 @@ export function ChatPanel() {
     // would otherwise fire N concurrent multipart uploads at once. Each
     // handleFileUpload surfaces its own error toast, so a mid-batch failure
     // doesn't abort the rest.
-    for (const file of files) void handleFileUpload(file)
+    void (async () => {
+      for (const file of files) await handleFileUpload(file)
+    })()
   }
 
   const messages = useMemo(() => conv?.messages ?? EMPTY_MESSAGES, [conv])
@@ -84,7 +86,13 @@ export function ChatPanel() {
   // Attach the scroll listener via a callback ref so it re-binds whenever the
   // scroll container mounts (e.g. when transitioning from EmptyState to the
   // populated view). The old [] deps approach attached once to a null element.
-  const setScrollRef = (el: HTMLDivElement | null) => {
+  // React calls the ref with null on unmount, which is where the listener is
+  // removed — the previous implementation returned before cleaning up, so the
+  // listener (and its closure over component state) leaked.
+  const scrollCleanup = useRef<(() => void) | null>(null)
+  const setScrollRef = useCallback((el: HTMLDivElement | null) => {
+    scrollCleanup.current?.()
+    scrollCleanup.current = null
     scrollRef.current = el
     if (!el) return
     const onScroll = () => {
@@ -93,14 +101,11 @@ export function ChatPanel() {
       setShowJump(!nearBottom)
     }
     el.addEventListener('scroll', onScroll, { passive: true })
-    // Store cleanup on the element via a dataset marker so the ref callback
-    // can remove the old listener if the element re-mounts.
-    const prev = (el as HTMLDivElement & { __cleanup?: () => void }).__cleanup
-    if (prev) prev()
-    ;(el as HTMLDivElement & { __cleanup?: () => void }).__cleanup = () => {
-      el.removeEventListener('scroll', onScroll)
-    }
-  }
+    scrollCleanup.current = () => el.removeEventListener('scroll', onScroll)
+  }, [])
+
+  // Safety net for a host that detaches without invoking the ref callback.
+  useEffect(() => () => scrollCleanup.current?.(), [])
 
   // Auto-scroll on new content, but throttle to one scroll per animation frame
   // so fast streaming (100s of tokens/sec) doesn't jank the layout.

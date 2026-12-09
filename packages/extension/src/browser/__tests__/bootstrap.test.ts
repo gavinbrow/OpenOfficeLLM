@@ -4,8 +4,8 @@
 // page throws an opaque error that surfaces to the user as "the assistant is
 // broken", when the truthful answer is "no extension may read this page".
 
-import { describe, it, expect } from 'vitest'
-import { isScriptableUrl } from '../bootstrap'
+import { describe, it, expect, vi } from 'vitest'
+import { isScriptableUrl, watchColorScheme } from '../bootstrap'
 
 describe('isScriptableUrl', () => {
   it('accepts ordinary web pages', () => {
@@ -42,5 +42,31 @@ describe('isScriptableUrl', () => {
   it('refuses empty and unparseable input rather than throwing', () => {
     expect(isScriptableUrl('')).toBe(false)
     expect(isScriptableUrl('not a url')).toBe(false)
+  })
+})
+
+describe('watchColorScheme', () => {
+  it('returns a cleanup that removes its media-query listener', () => {
+    const listeners = new Set<(e: MediaQueryListEvent) => void>()
+    const mq = {
+      matches: false,
+      media: '(prefers-color-scheme: dark)',
+      addEventListener: (_type: string, l: (e: MediaQueryListEvent) => void) => listeners.add(l),
+      removeEventListener: (_type: string, l: (e: MediaQueryListEvent) => void) =>
+        listeners.delete(l),
+    } as unknown as MediaQueryList
+
+    const original = window.matchMedia
+    window.matchMedia = vi.fn(() => mq) as unknown as typeof window.matchMedia
+    try {
+      const stop = watchColorScheme(() => {})
+      // StrictMode mounts effects twice; each call must own one listener...
+      expect(listeners.size).toBe(1)
+      stop()
+      // ...and every call must take its own listener away again.
+      expect(listeners.size).toBe(0)
+    } finally {
+      window.matchMedia = original
+    }
   })
 })

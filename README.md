@@ -134,7 +134,7 @@ certificate authority — that is the CA prompt, not a security warning.
 > `com.apple.quarantine` attribute that browsers staple onto downloads. On
 > macOS 15 (Sequoia) and later the dialog reads **"Apple could not verify
 > 'OpenOfficeLLM' is free of malware that may harm your Mac"** and offers only
-> *Done* or *Move to Trash* — Sequoia removed the old Control-click → **Open**
+> _Done_ or _Move to Trash_ — Sequoia removed the old Control-click → **Open**
 > bypass, so there is no way through the dialog itself.
 >
 > Worse, it does not stay a single dialog. `--install` registers a LaunchAgent
@@ -145,7 +145,7 @@ certificate authority — that is the CA prompt, not a security warning.
 > The script sidesteps all of it because `curl` does not set the quarantine
 > attribute, so the installed bundle is never in Gatekeeper's scope. To rescue
 > a DMG install you already have, run `xattr -dr com.apple.quarantine
-> /Applications/OpenOfficeLLM.app` — or just run the script, which tears down
+/Applications/OpenOfficeLLM.app` — or just run the script, which tears down
 > the LaunchAgent first and then replaces the app.
 >
 > This all goes away once the app is Developer ID-signed and notarized, which

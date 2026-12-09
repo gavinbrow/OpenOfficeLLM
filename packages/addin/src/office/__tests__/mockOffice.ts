@@ -457,7 +457,14 @@ export function installWordMock(initial: Partial<WordDocState> = {}): WordDocSta
         for (const op of pending.splice(0)) op()
       },
     }
-    return cb(context)
+    // A real Word.run flushes queued commands when the callback resolves,
+    // error or not — the behaviour that makes a rejected batch commit its
+    // earlier edits unless the adapter validates before queueing anything.
+    try {
+      return await cb(context)
+    } finally {
+      for (const op of pending.splice(0)) op()
+    }
   }
 
   ;(globalThis as Record<string, unknown>).Word = {
@@ -485,6 +492,9 @@ export function installExcelMock(
   initial: Partial<ExcelSheetState> & {
     selectedAddress?: string
     selectedSize?: [number, number]
+    /** Zero-based sheet origin of the used range (default A1). */
+    usedRangeRowIndex?: number
+    usedRangeColumnIndex?: number
   } = {},
 ): ExcelSheetState {
   const state: ExcelSheetState = {
@@ -494,14 +504,45 @@ export function installExcelMock(
     writes: [],
   }
   const selectedSize = initial.selectedSize ?? [1, 1]
+  const usedRow = initial.usedRangeRowIndex ?? 0
+  const usedCol = initial.usedRangeColumnIndex ?? 0
 
-  function makeRange(address: string, values: unknown[][], formulas: unknown[][]) {
+  function colLetter(index: number): string {
+    let n = index
+    let out = ''
+    do {
+      out = String.fromCharCode(65 + (n % 26)) + out
+      n = Math.floor(n / 26) - 1
+    } while (n >= 0)
+    return out
+  }
+
+  function rangeAddress(
+    rowIndex: number,
+    columnIndex: number,
+    rowCount: number,
+    columnCount: number,
+  ): string {
+    const start = `${colLetter(columnIndex)}${rowIndex + 1}`
+    if (rowCount <= 1 && columnCount <= 1) return start
+    return `${start}:${colLetter(columnIndex + columnCount - 1)}${rowIndex + rowCount}`
+  }
+
+  function makeRange(
+    address: string,
+    values: unknown[][],
+    formulas: unknown[][],
+    rowIndex = 0,
+    columnIndex = 0,
+  ) {
+    const rowCount = values.length
+    const columnCount = values[0]?.length ?? 0
     return {
       address,
-      rowCount: values.length,
-      columnCount: values[0]?.length ?? 0,
-      rowIndex: 0,
-      columnIndex: 0,
+      rowCount,
+      columnCount,
+      rowIndex,
+      columnIndex,
       load: () => undefined,
       get values() {
         return values
@@ -519,9 +560,22 @@ export function installExcelMock(
         state.writes.push({ address, kind: 'values', payload: v })
       },
       format: { font: {}, fill: {} },
-      getRow: (i: number) => makeRange(`row${i}`, values.slice(i), formulas.slice(i)),
+      getRow: (i: number) =>
+        makeRange(
+          rangeAddress(rowIndex + i, columnIndex, rowCount - i, columnCount),
+          values.slice(i),
+          formulas.slice(i),
+          rowIndex + i,
+          columnIndex,
+        ),
       getResizedRange: (rows: number) =>
-        makeRange(address, values.slice(0, rows + 1), formulas.slice(0, rows + 1)),
+        makeRange(
+          rangeAddress(rowIndex, columnIndex, rows + 1, columnCount),
+          values.slice(0, rows + 1),
+          formulas.slice(0, rows + 1),
+          rowIndex,
+          columnIndex,
+        ),
     }
   }
 
@@ -529,11 +583,19 @@ export function installExcelMock(
     const sheet = {
       name: state.name,
       load: () => undefined,
-      getUsedRange: () => makeRange('A1:E9', state.values, state.formulas),
+      getUsedRange: () =>
+        makeRange(
+          rangeAddress(usedRow, usedCol, state.values.length, state.values[0]?.length ?? 0),
+          state.values,
+          state.formulas,
+          usedRow,
+          usedCol,
+        ),
       getRange: (addr: string) => {
         // A cell being read for the clobber check must report its own formula.
         const existing = lookupFormula(state, addr)
-        return makeRange(addr, [[lookupValue(state, addr)]], [[existing]])
+        const at = parseAddr(addr) ?? { row: 0, col: 0 }
+        return makeRange(addr, [[lookupValue(state, addr)]], [[existing]], at.row, at.col)
       },
     }
     const context = {

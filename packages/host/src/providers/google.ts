@@ -254,12 +254,21 @@ function textOf(content: string | ContentBlock[]): string {
 
 function toGeminiContent(m: ChatMessage): Record<string, unknown> {
   const role = m.role === 'assistant' ? 'model' : m.role === 'tool' ? 'user' : m.role
-  if (m.role === 'tool' && m.toolCallId) {
-    // Tool results carry their text as the function response; image blocks
-    // are not meaningful here, so flatten to text.
+  if (m.role === 'tool' && (m.toolName || m.toolCallId)) {
+    // Gemini correlates a function response with the declaration by NAME, not
+    // by an opaque call id (its own functionCall events carry no id at all).
+    // Sending the call id here desynchronises round 2 of an agentic loop: the
+    // upstream response is rejected or the result is matched to nothing.
     return {
       role: 'user',
-      parts: [{ functionResponse: { name: m.toolCallId, response: { result: textOf(m.content) } } }],
+      parts: [
+        {
+          functionResponse: {
+            name: m.toolName ?? m.toolCallId ?? '',
+            response: { result: textOf(m.content) },
+          },
+        },
+      ],
     }
   }
   const parts: unknown[] = []

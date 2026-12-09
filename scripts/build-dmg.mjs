@@ -368,11 +368,11 @@ step('creating update zip', () => {
   const zipSrc = join(STAGING, 'zip-src')
   rmSync(zipSrc, { recursive: true, force: true })
   cpSync(APP_DIR, join(zipSrc, 'OpenOfficeLLM.app'), { recursive: true })
-    execFileSync(
-      'codesign',
-      ['--force', '--deep', '--sign', '-', join(zipSrc, 'OpenOfficeLLM.app')],
-      { stdio: 'inherit' },
-    )
+  execFileSync(
+    'codesign',
+    ['--force', '--deep', '--sign', '-', join(zipSrc, 'OpenOfficeLLM.app')],
+    { stdio: 'inherit' },
+  )
   const zipPath = join(DIST_OUT, `OpenOfficeLLM-${VERSION}-macOS.zip`)
   execFileSync(
     'ditto',

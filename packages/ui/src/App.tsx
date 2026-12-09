@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useUiStore } from './store/uiStore'
 import { useModelsStore } from './store/modelsStore'
 import { useSettingsStore } from './store/settingsStore'
@@ -14,8 +14,9 @@ import { UsageBar } from './components/UsageBar'
 import { Sidebar, SidebarToggle } from './components/Sidebar'
 import { SettingsPanel } from './components/SettingsPanel'
 import { ErrorBanner, Toasts } from './components/ErrorBanner'
-import { SettingsIcon, CloseIcon } from './components/icons'
+import { SettingsIcon } from './components/icons'
 import { UpdateBadge } from './components/UpdateBadge'
+import { UpdateCountdown } from './components/UpdateCountdown'
 import { applyTheme } from './theme'
 
 export function App() {
@@ -29,9 +30,6 @@ export function App() {
   const loadSettings = useSettingsStore((s) => s.load)
   const setTheme = useUiStore((s) => s.setTheme)
   const savedTheme = useSettingsStore((s) => s.settings.theme)
-  const updateCountdown = useUiStore((s) => s.updateCountdown)
-  const latestVersion = useUiStore((s) => s.latestVersion)
-  const cancelUpdateCountdown = useUiStore((s) => s.cancelUpdateCountdown)
 
   useEffect(() => {
     applyTheme(theme)
@@ -65,6 +63,31 @@ export function App() {
       cancelled = true
     }
   }, [setServiceDown, setUpdateAvailable, loadModels, loadSettings])
+
+  // Service-down recovery. ServiceDownScreen only flips `serviceDown` back to
+  // false once the host answers; nothing re-ran the bootstrap loads, so the
+  // pane came back with an empty model list ("No models found") and stale
+  // update state until the user reopened it. Reload on the down→up edge.
+  const wasServiceDown = useRef(serviceDown)
+  useEffect(() => {
+    const recovered = wasServiceDown.current && !serviceDown
+    wasServiceDown.current = serviceDown
+    if (!recovered) return
+    void loadModels()
+    void loadSettings()
+    // The down screen never learns the host's version/update state; fetch it
+    // here so a release published while the host was down still surfaces.
+    void getHealth()
+      .then((h) => {
+        if (h.status === 'ok' || h.status === 'degraded') {
+          setServiceDown(false, h.version)
+          setUpdateAvailable(h.updateAvailable ?? false, h.latestVersion ?? null)
+        }
+      })
+      .catch(() => {
+        // Still flapping; the down screen keeps polling.
+      })
+  }, [serviceDown, loadModels, loadSettings, setServiceDown, setUpdateAvailable])
 
   if (serviceDown) {
     return (
@@ -123,20 +146,7 @@ export function App() {
         </main>
       </div>
       <SettingsPanel />
-      {updateCountdown !== null && (
-        <div className="fixed bottom-3 right-3 z-50 flex items-center gap-2 rounded-lg bg-surface-inverse px-3 py-2 text-xs text-fg-inverse shadow-pop">
-          <span>
-            Updating to v{latestVersion ?? ''} — restarting in {updateCountdown}…{' '}
-          </span>
-          <button
-            className="icon-btn h-4 w-4"
-            onClick={cancelUpdateCountdown}
-            aria-label="Cancel update"
-          >
-            <CloseIcon size={10} />
-          </button>
-        </div>
-      )}
+      <UpdateCountdown />
       <Toasts />
     </div>
   )

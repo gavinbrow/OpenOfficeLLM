@@ -13,7 +13,9 @@ import os from 'node:os'
 
 const TMP_DIR = path.join(os.tmpdir(), `ool-attach-test-${process.pid}-${Date.now()}`)
 
-async function withTempStore<T>(fn: (mod: typeof import('../attachments/store.js')) => Promise<T>): Promise<T> {
+async function withTempStore<T>(
+  fn: (mod: typeof import('../attachments/store.js')) => Promise<T>,
+): Promise<T> {
   const origAppData = process.env.APPDATA
   const origHome = process.env.HOME
   const tmpAppData = path.join(TMP_DIR, 'appdata')

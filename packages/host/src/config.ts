@@ -189,6 +189,11 @@ function migrate(raw: unknown): unknown {
   return current
 }
 
+function clampInt(value: unknown, min: number, max: number, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.min(max, Math.max(min, Math.round(value)))
+}
+
 function normalizeSettings(raw: unknown): Settings {
   if (raw === null || typeof raw !== 'object') return { ...DEFAULT_SETTINGS }
   const obj = raw as Partial<Settings>
@@ -200,11 +205,18 @@ function normalizeSettings(raw: unknown): Settings {
     defaultMode: merge(def.defaultMode, obj.defaultMode),
     defaultContext: merge(def.defaultContext, obj.defaultContext),
     theme: obj.theme ?? def.theme,
-    contextTrimWarningTokens:
-      typeof obj.contextTrimWarningTokens === 'number'
-        ? obj.contextTrimWarningTokens
-        : def.contextTrimWarningTokens,
-    agenticStepCap: migrateStepCap(obj.agenticStepCap),
+    // Numeric fields are clamped rather than trusted: the schema rejects
+    // out-of-range values, and a rejected settings object discards the ENTIRE
+    // live config — imported providers, MCP servers with their consent,
+    // agents, and pairings all silently revert to defaults. One bad number
+    // must never cost the rest of the file.
+    contextTrimWarningTokens: clampInt(
+      obj.contextTrimWarningTokens,
+      100,
+      Number.MAX_SAFE_INTEGER,
+      def.contextTrimWarningTokens,
+    ),
+    agenticStepCap: clampInt(migrateStepCap(obj.agenticStepCap), 1, 100, def.agenticStepCap),
     showReasoning: typeof obj.showReasoning === 'boolean' ? obj.showReasoning : def.showReasoning,
     // A pre-migration config could still hold the v1 object shape here; coerce
     // rather than let it reach the schema and fail the whole load.

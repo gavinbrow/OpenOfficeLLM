@@ -251,7 +251,12 @@ describe('renderContextSection (attachment)', () => {
   })
 
   it('falls back to the host line when isAttachment is true but fileName is missing', () => {
-    const ctx: DocumentContext = { host: 'word', scope: 'document', text: 'body', isAttachment: true }
+    const ctx: DocumentContext = {
+      host: 'word',
+      scope: 'document',
+      text: 'body',
+      isAttachment: true,
+    }
     expect(renderContextSection(ctx)!).toContain('working in Word')
   })
 })
@@ -319,7 +324,11 @@ describe('buildAttachmentPayload', () => {
       mimeType: 'image/png',
     })
     const out = await buildAttachmentPayload({
-      req: req({ attachments: [ref({ id: 'att-img', fileName: 'photo.png', kind: 'image', mimeType: 'image/png' })] }),
+      req: req({
+        attachments: [
+          ref({ id: 'att-img', fileName: 'photo.png', kind: 'image', mimeType: 'image/png' }),
+        ],
+      }),
       visionCapable: true,
     })
     expect(out.imageBlocks).toHaveLength(1)
@@ -344,7 +353,11 @@ describe('buildAttachmentPayload', () => {
     vi.mocked(getBytes).mockReturnValue({ buffer: Buffer.from('px'), mimeType: 'image/png' })
     vi.mocked(extractTextOcr).mockResolvedValue('ocr result text')
     const out = await buildAttachmentPayload({
-      req: req({ attachments: [ref({ id: 'att-img', fileName: 'scan.png', kind: 'image', mimeType: 'image/png' })] }),
+      req: req({
+        attachments: [
+          ref({ id: 'att-img', fileName: 'scan.png', kind: 'image', mimeType: 'image/png' }),
+        ],
+      }),
       visionCapable: false,
     })
     expect(out.imageBlocks).toEqual([])
@@ -365,7 +378,11 @@ describe('buildAttachmentPayload', () => {
     vi.mocked(getBytes).mockReturnValue({ buffer: Buffer.from('px'), mimeType: 'image/png' })
     vi.mocked(extractTextOcr).mockResolvedValue('')
     const out = await buildAttachmentPayload({
-      req: req({ attachments: [ref({ id: 'att-img', fileName: 'blank.png', kind: 'image', mimeType: 'image/png' })] }),
+      req: req({
+        attachments: [
+          ref({ id: 'att-img', fileName: 'blank.png', kind: 'image', mimeType: 'image/png' }),
+        ],
+      }),
       visionCapable: false,
     })
     expect(out.systemSection).toContain('no text')
@@ -383,7 +400,11 @@ describe('buildAttachmentPayload', () => {
     vi.mocked(getBytes).mockReturnValue({ buffer: Buffer.from('px'), mimeType: 'image/png' })
     vi.mocked(extractTextOcr).mockRejectedValue(new Error('ocr crash'))
     const out = await buildAttachmentPayload({
-      req: req({ attachments: [ref({ id: 'att-img', fileName: 'broken.png', kind: 'image', mimeType: 'image/png' })] }),
+      req: req({
+        attachments: [
+          ref({ id: 'att-img', fileName: 'broken.png', kind: 'image', mimeType: 'image/png' }),
+        ],
+      }),
       visionCapable: false,
     })
     expect(out.systemSection).toContain('OCR failed')

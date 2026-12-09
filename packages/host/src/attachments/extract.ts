@@ -49,22 +49,69 @@ export interface ExtractResult {
  *  text means the model sees the raw file rather than a re-serialized
  *  approximation of it. */
 const TEXT_EXTENSIONS = new Set([
-  '.txt', '.md', '.markdown', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml',
-  '.html', '.htm', '.svg', '.log', '.ini', '.env', '.cfg', '.conf', '.toml',
+  '.txt',
+  '.md',
+  '.markdown',
+  '.csv',
+  '.tsv',
+  '.json',
+  '.xml',
+  '.yaml',
+  '.yml',
+  '.html',
+  '.htm',
+  '.svg',
+  '.log',
+  '.ini',
+  '.env',
+  '.cfg',
+  '.conf',
+  '.toml',
   '.sql',
   // Source code.
-  '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.py', '.rb', '.go', '.rs',
-  '.java', '.c', '.h', '.cpp', '.cc', '.hpp', '.cs', '.php', '.sh', '.bash',
-  '.zsh', '.ps1', '.bat', '.cmd', '.swift', '.kt', '.scala', '.lua', '.pl',
-  '.r', '.dart', '.vue', '.svelte', '.astro', '.graphql', '.gql', '.proto',
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.py',
+  '.rb',
+  '.go',
+  '.rs',
+  '.java',
+  '.c',
+  '.h',
+  '.cpp',
+  '.cc',
+  '.hpp',
+  '.cs',
+  '.php',
+  '.sh',
+  '.bash',
+  '.zsh',
+  '.ps1',
+  '.bat',
+  '.cmd',
+  '.swift',
+  '.kt',
+  '.scala',
+  '.lua',
+  '.pl',
+  '.r',
+  '.dart',
+  '.vue',
+  '.svelte',
+  '.astro',
+  '.graphql',
+  '.gql',
+  '.proto',
   // Dotfiles without a suffix: `Makefile`, `Dockerfile`, `.gitignore`, etc.
   // are matched by lowercase basename below.
 ])
 
 /** Lowercase basenames that count as text even though they have no extension. */
-const TEXT_BASENAMES = new Set([
-  'makefile', 'dockerfile', '.gitignore', '.editorconfig', '.env',
-])
+const TEXT_BASENAMES = new Set(['makefile', 'dockerfile', '.gitignore', '.editorconfig', '.env'])
 
 function extOf(fileName: string): string {
   return path.extname(fileName).toLowerCase()

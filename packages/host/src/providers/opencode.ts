@@ -124,35 +124,13 @@ export class OpencodeAdapter implements ProviderAdapter {
       return
     }
 
-    try {
-      const promptRes = await fetchWithRetry(
-        () =>
-          fetch(`${this.baseUrl}/session/${encodeURIComponent(sessionId)}/prompt_async`, {
-            method: 'POST',
-            headers: { 'content-type': 'application/json', ...this.authHeaders() },
-            body: JSON.stringify({ prompt }),
-            signal,
-          }),
-        { signal, logTag: this.id, isIdempotent: false },
-      )
-      if (!promptRes.ok) {
-        const text = await promptRes.text().catch(() => '')
-        yield {
-          type: 'error',
-          code: 'upstream',
-          message: `opencode prompt failed: ${text.slice(0, 200)}`,
-          retryable: true,
-        }
-        return
-      }
-    } catch (e) {
-      if (signal.aborted || (e as Error).message === 'aborted') return
-      yield toStreamEvent(
-        e instanceof ProviderError ? e : new NetworkError(String((e as Error).message ?? e)),
-      )
-      return
-    }
-
+    // Subscribe to the global event stream BEFORE sending the prompt.
+    // opencode streams events for work as it happens; opening the stream after
+    // the prompt (the previous order) lost every event emitted while the
+    // prompt request was in flight — including leading deltas and a `done` that
+    // may already have fired, which left the caller waiting for a turn that had
+    // finished.
+    let eventBody: ReadableStream<Uint8Array>
     try {
       const evRes = await fetch(`${this.baseUrl}/global/event`, {
         method: 'GET',
@@ -168,7 +146,48 @@ export class OpencodeAdapter implements ProviderAdapter {
         }
         return
       }
-      for await (const ev of parseSseStream(evRes.body)) {
+      eventBody = evRes.body
+    } catch (e) {
+      if (signal.aborted || (e as Error).message === 'aborted') return
+      yield toStreamEvent(
+        e instanceof ProviderError ? e : new NetworkError(String((e as Error).message ?? e)),
+      )
+      return
+    }
+
+    try {
+      const promptRes = await fetchWithRetry(
+        () =>
+          fetch(`${this.baseUrl}/session/${encodeURIComponent(sessionId)}/prompt_async`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', ...this.authHeaders() },
+            body: JSON.stringify({ prompt }),
+            signal,
+          }),
+        { signal, logTag: this.id, isIdempotent: false },
+      )
+      if (!promptRes.ok) {
+        const text = await promptRes.text().catch(() => '')
+        await eventBody.cancel().catch(() => {})
+        yield {
+          type: 'error',
+          code: 'upstream',
+          message: `opencode prompt failed: ${text.slice(0, 200)}`,
+          retryable: true,
+        }
+        return
+      }
+    } catch (e) {
+      await eventBody.cancel().catch(() => {})
+      if (signal.aborted || (e as Error).message === 'aborted') return
+      yield toStreamEvent(
+        e instanceof ProviderError ? e : new NetworkError(String((e as Error).message ?? e)),
+      )
+      return
+    }
+
+    try {
+      for await (const ev of parseSseStream(eventBody)) {
         if (signal.aborted) return
         if (!ev.data) continue
         let obj: unknown
@@ -230,7 +249,16 @@ function mapOpencodeEvent(obj: unknown, sessionId: string): StreamEvent[] {
     usage?: { promptTokens?: number; completionTokens?: number }
     done?: boolean
   }
-  const belongs = ev.sessionID === sessionId || ev.sessionId === sessionId || !ev.sessionID
+  // An event that names a session belongs to this request only when every
+  // session field it carries matches exactly. The previous check treated "no
+  // sessionID field" as global, so an event carrying only a FOREIGN `sessionId`
+  // slipped through and injected another session's tokens into this turn.
+  // Events that declare no session at all really are global (heartbeats,
+  // server-level notices) and are still admitted.
+  const declared = [ev.sessionID, ev.sessionId].filter(
+    (v): v is string => typeof v === 'string' && v.length > 0,
+  )
+  const belongs = declared.length === 0 || declared.every((v) => v === sessionId)
   if (!belongs) return []
   switch (ev.type) {
     case 'message':

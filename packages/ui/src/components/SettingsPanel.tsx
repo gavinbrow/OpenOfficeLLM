@@ -52,6 +52,7 @@ function SettingsPanelInner() {
   const surface = getSurface()
   const close = useUiStore((s) => s.closeSettings)
   const settings = useSettingsStore((s) => s.settings)
+  const settingsLoading = useSettingsStore((s) => s.loading)
   const save = useSettingsStore((s) => s.save)
   const models = useModelsStore((s) => s.models)
   const hidden = useModelsStore((s) => s.hidden)
@@ -61,6 +62,19 @@ function SettingsPanelInner() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
   const panelRef = useRef<HTMLDivElement>(null)
+
+  // The draft is a snapshot so typing is not fought by store updates, but that
+  // snapshot must follow the host settings when they arrive *after* the panel
+  // opened. Without this, opening Settings during startup (or while a reload is
+  // in flight) left a stale defaults draft, and Save wrote it back over the
+  // freshly loaded configuration. Adjusting state during render (rather than in
+  // an effect) is the React-recommended shape for "reset state when a value
+  // changes" and avoids an extra paint with the stale draft.
+  const [prevSettingsLoading, setPrevSettingsLoading] = useState(settingsLoading)
+  if (prevSettingsLoading !== settingsLoading) {
+    setPrevSettingsLoading(settingsLoading)
+    if (!settingsLoading) setDraft(settings)
+  }
 
   // Escape closes; focus is trapped within the panel by intercepting Tab at
   // the boundary. Focus the panel on open and return focus to the previously

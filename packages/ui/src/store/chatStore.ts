@@ -25,6 +25,7 @@ import { useModelsStore } from './modelsStore'
 import { useSettingsStore } from './settingsStore'
 import { useContextStore } from './contextStore'
 import { useProposalStore } from './proposalStore'
+import { useUiStore } from './uiStore'
 import { getHost, getAdapter, getDocumentKey, settingsHost, shell } from '../host/bridge'
 
 /** Flatten message content to a string. The pane only ever produces string
@@ -94,6 +95,16 @@ export interface ChatState {
 const SESSION_KEY = 'chat.conversations'
 const ACTIVE_KEY = 'chat.activeId'
 
+/** How many conversations to keep in localStorage. Chats are small individually
+ *  but the transcript also caches attachment text and long tool results; an
+ *  uncapped list eventually exceeds the ~5 MB quota and every later write
+ *  fails, so the user silently loses *all* history-in-progress. The active chat
+ *  is always kept. */
+const MAX_CONVERSATIONS = 50
+/** Transcript writes are batched. Streaming appends a message per token; before
+ *  this, each one re-serialized the entire history. */
+const PERSIST_DEBOUNCE_MS = 500
+
 function genId(prefix = 'id'): string {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
 }
@@ -108,7 +119,8 @@ function deriveTitle(text: string): string {
   return `${trimmed.slice(0, 40)}…`
 }
 
-function ensureConversation(state: ChatState): Conversation {
+function ensureConversation(set: SetState, get: GetState): Conversation {
+  const state = get()
   const active = state.activeId ? state.conversations.find((c) => c.id === state.activeId) : null
   if (active) return active
   const conv: Conversation = {
@@ -119,15 +131,86 @@ function ensureConversation(state: ChatState): Conversation {
     updatedAt: nowMs(),
     docKey: getDocumentKey(),
   }
-  state.conversations = [conv, ...state.conversations]
-  state.activeId = conv.id
-  persistConversations(state.conversations, conv.id)
+  // Route the insertion through `set`: mutating the object returned by
+  // getState() bypasses zustand's subscribers (and React's snapshot), so the
+  // sidebar did not learn about a chat created by the first send.
+  set((s) => {
+    const conversations = [conv, ...s.conversations]
+    persistConversations(conversations, conv.id, true)
+    return { conversations, activeId: conv.id }
+  })
   return conv
 }
 
-function persistConversations(conversations: Conversation[], activeId: string | null) {
-  savePersisted(SESSION_KEY, conversations)
+/** Keep the active chat plus the most recently updated ones. Exported for the
+ *  prune regression test; not part of the public store surface. */
+export function pruneConversations(
+  conversations: Conversation[],
+  activeId: string | null,
+): Conversation[] {
+  if (conversations.length <= MAX_CONVERSATIONS) return conversations
+  const byRecency = [...conversations].sort((a, b) => b.updatedAt - a.updatedAt)
+  const keep = new Set(byRecency.slice(0, MAX_CONVERSATIONS).map((c) => c.id))
+  if (activeId && !keep.has(activeId)) {
+    // Make room for the active conversation rather than exceeding the cap: the
+    // least-recently used entry is the right one to give up.
+    const victim = byRecency[MAX_CONVERSATIONS - 1]
+    if (victim) keep.delete(victim.id)
+    keep.add(activeId)
+  }
+  return conversations.filter((c) => keep.has(c.id))
+}
+
+let persistTimer: ReturnType<typeof setTimeout> | null = null
+let pendingConversations: Conversation[] | null = null
+let pendingActiveId: string | null = null
+let persistFailureReported = false
+
+/** Tell the user once per session that history is no longer being saved. A
+ *  toast per token would be worse than the silence it replaces. */
+function reportPersistFailure(): void {
+  if (persistFailureReported) return
+  persistFailureReported = true
+  useUiStore.getState().toast({
+    kind: 'error',
+    message:
+      "Chat history couldn't be saved — browser storage is full. Delete older conversations to free space.",
+  })
+}
+
+/** Write any pending transcript now. Called at the end of each agent round, on
+ *  chat switches, and from tests. */
+export function flushChatPersistence(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer)
+    persistTimer = null
+  }
+  if (!pendingConversations) return
+  const conversations = pendingConversations
+  const activeId = pendingActiveId
+  pendingConversations = null
+  pendingActiveId = null
+  if (!savePersisted(SESSION_KEY, pruneConversations(conversations, activeId))) {
+    reportPersistFailure()
+  }
+}
+
+function persistConversations(
+  conversations: Conversation[],
+  activeId: string | null,
+  immediate = false,
+): void {
+  // `activeId` is one short string: write it right away so a reload reopens the
+  // right chat even while the (large) transcript write is still debounced.
   savePersisted(ACTIVE_KEY, activeId)
+  pendingConversations = conversations
+  pendingActiveId = activeId
+  if (immediate) {
+    flushChatPersistence()
+    return
+  }
+  if (persistTimer !== null) clearTimeout(persistTimer)
+  persistTimer = setTimeout(flushChatPersistence, PERSIST_DEBOUNCE_MS)
 }
 
 let activeStream: StreamHandle | null = null
@@ -137,6 +220,38 @@ let activeStream: StreamHandle | null = null
 // conversation — e.g. user switches chats or sends again before the prior
 // stream's `finally` runs.
 let streamGeneration = 0
+
+/** Stop the in-flight turn, if any, and reset the streaming state.
+ *
+ *  Bumping the generation is what stops the loop: its next checkpoint (before
+ *  a round or a tool call) notices the mismatch and returns instead of running
+ *  more tools against whatever document is now in front of the user. Without
+ *  this, switching chats mid-stream left the loop writing into a conversation
+ *  nobody was looking at while `streaming` stayed true in the new one.
+ *
+ *  Returns the host request id so the caller can tell the host to tear down its
+ *  stream. */
+function abortActiveTurn(set: SetState, get: GetState): string | null {
+  const state = get()
+  if (!state.streaming) return null
+  const reqId = state.streamingRequestId
+  streamGeneration++
+  activeStream?.abort()
+  activeStream = null
+  set({ streaming: false, streamingRequestId: null, reconnecting: null, runningTool: null })
+  // The abandoned turn's transcript still belongs on disk even though the loop
+  // has stopped; don't let a debounced write die with the generation.
+  flushChatPersistence()
+  return reqId
+}
+
+/** Best-effort host-side cancel for a turn we just abandoned. */
+function notifyCancel(reqId: string | null): void {
+  if (!reqId) return
+  void cancelChat(reqId).catch(() => {
+    // best-effort
+  })
+}
 
 /** Resolve the edit mode for a turn. */
 function resolveMode(override?: EditMode): EditMode {
@@ -200,9 +315,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
   stepLimit: null,
 
   adoptDocument: (docKey) => {
+    const active = get().conversations.find((c) => c.id === get().activeId)
+    if (active?.docKey === docKey) return
+    // A different document means a different conversation: an in-flight turn
+    // belongs to the one we are leaving.
+    notifyCancel(abortActiveTurn(set, get))
     set((s) => {
-      const active = s.conversations.find((c) => c.id === s.activeId)
-      if (active?.docKey === docKey) return {}
       const mine = s.conversations
         .filter((c) => c.docKey === docKey)
         .sort((a, b) => b.updatedAt - a.updatedAt)
@@ -210,9 +328,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       savePersisted(ACTIVE_KEY, activeId)
       return { activeId, lastError: null, stepLimit: null }
     })
+    // Proposals were staged against the previous document/tab; they are not
+    // applicable here.
+    useProposalStore.getState().discardAll()
   },
 
   newChat: () => {
+    notifyCancel(abortActiveTurn(set, get))
     const conv: Conversation = {
       id: genId('conv'),
       title: 'New chat',
@@ -223,13 +345,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     set((s) => {
       const conversations = [conv, ...s.conversations]
-      persistConversations(conversations, conv.id)
+      persistConversations(conversations, conv.id, true)
       return { conversations, activeId: conv.id, lastError: null, stepLimit: null }
     })
     useProposalStore.getState().discardAll()
   },
 
   selectChat: (id) => {
+    if (id !== get().activeId) notifyCancel(abortActiveTurn(set, get))
     savePersisted(ACTIVE_KEY, id)
     set({ activeId: id, lastError: null, stepLimit: null })
     useProposalStore.getState().discardAll()
@@ -240,17 +363,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const conversations = s.conversations.map((c) =>
         c.id === id ? { ...c, title: title.trim() || c.title, updatedAt: nowMs() } : c,
       )
-      persistConversations(conversations, s.activeId)
+      persistConversations(conversations, s.activeId, true)
       return { conversations }
     }),
 
-  deleteChat: (id) =>
+  deleteChat: (id) => {
+    if (get().activeId === id) notifyCancel(abortActiveTurn(set, get))
     set((s) => {
       const conversations = s.conversations.filter((c) => c.id !== id)
       const activeId = s.activeId === id ? (conversations[0]?.id ?? null) : s.activeId
-      persistConversations(conversations, activeId)
+      persistConversations(conversations, activeId, true)
       return { conversations, activeId }
-    }),
+    })
+  },
 
   send: async (text, opts) => {
     const state = get()
@@ -266,7 +391,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
 
     const mode = resolveMode(opts?.mode)
+    // Claim the streaming flag before the first `await`. Checking it and only
+    // setting it after gatherContext() left a window in which a second
+    // Enter/Send saw streaming=false and started a parallel turn — two loops
+    // writing into the same transcript with interleaved deltas.
+    set({ streaming: true, streamingRequestId: null, lastError: null, stepLimit: null })
+    const generationAtClaim = streamGeneration
     const context = await gatherContext()
+    // A chat switch/delete/cancel during the read bumps the generation. The
+    // turn must stop here, before it creates a conversation or starts a loop
+    // that would immediately re-flag `streaming` in the newly selected chat.
+    if (streamGeneration !== generationAtClaim) return
     const attachments = gatherAttachments()
 
     // A new turn supersedes anything staged by the previous one. Leaving stale
@@ -274,7 +409,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // model out of.
     useProposalStore.getState().discardAll()
 
-    const conv = ensureConversation(get())
+    const conv = ensureConversation(set, get)
     const userMsg: ChatMessage = {
       id: genId('msg'),
       role: 'user',
@@ -313,23 +448,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   cancel: async () => {
-    const state = get()
-    if (!state.streaming) return
-    const reqId = state.streamingRequestId
-    // Bump the generation first so an in-flight loop stops issuing new rounds,
-    // then abort the local fetch so the stream exits promptly, then notify the
-    // host. If reqId is null (start event hasn't arrived yet), the host tears
-    // down its orphan stream when it sees the client disconnect.
-    streamGeneration++
-    activeStream?.abort()
-    if (reqId) {
-      try {
-        await cancelChat(reqId)
-      } catch {
-        // best-effort
-      }
+    const reqId = abortActiveTurn(set, get)
+    // If reqId is null (start event hasn't arrived yet), the host tears down its
+    // orphan stream when it sees the client disconnect.
+    if (!reqId) return
+    try {
+      await cancelChat(reqId)
+    } catch {
+      // best-effort
     }
-    set({ streaming: false, streamingRequestId: null, reconnecting: null, runningTool: null })
   },
 
   retry: async (messageId) => {
@@ -351,7 +478,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return
     }
     const mode = resolveMode()
+    // Same synchronous claim as send(): the guard below the initial `if
+    // (streaming)` must not race a second retry through gatherContext().
+    set({ streaming: true, streamingRequestId: null, lastError: null, stepLimit: null })
+    const generationAtClaim = streamGeneration
     const context = await gatherContext()
+    if (streamGeneration !== generationAtClaim) return
     // Attachments are read live from the store, so a retry sends whatever chips
     // are currently attached — not what was attached on the original send. If
     // the user removed a file before retrying, it isn't re-sent.
@@ -400,7 +532,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const edited: ChatMessage = { ...target, content: trimmed, createdAt: nowMs() }
     const history = [...truncated, edited]
     const mode = resolveMode()
+    set({ streaming: true, streamingRequestId: null, lastError: null, stepLimit: null })
+    const generationAtClaim = streamGeneration
     const context = await gatherContext()
+    if (streamGeneration !== generationAtClaim) return
     // Same live-read as retry: a chip the user removed before resending the
     // edit isn't re-sent.
     const attachments = gatherAttachments()
@@ -587,6 +722,10 @@ async function runAgentLoop(set: SetState, get: GetState, opts: TurnOptions): Pr
       }
       set({ runningTool: null })
       working = [...working, ...toolMessages]
+      // A round boundary is a natural durable point: the tool results the next
+      // round depends on should survive a reload even if the browser is closed
+      // while the model is still thinking.
+      flushChatPersistence()
     }
 
     // Ran out of rounds with the model still wanting tools. Not an error — the
@@ -596,6 +735,8 @@ async function runAgentLoop(set: SetState, get: GetState, opts: TurnOptions): Pr
     if (streamGeneration === myGeneration) {
       set({ streaming: false, streamingRequestId: null, reconnecting: null, runningTool: null })
       activeStream = null
+      // Round end / idle: the debounce may still be holding the final tokens.
+      flushChatPersistence()
     }
   }
 }
@@ -752,7 +893,7 @@ async function executeToolCall(
   if (!adapter) {
     return {
       content:
-        'No document is open. This add-in is running outside Word or Excel, so document tools are unavailable.',
+        'No document is open. This add-in is running outside a supported Office app, so document tools are unavailable.',
       isError: true,
     }
   }

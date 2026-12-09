@@ -26,6 +26,7 @@ const VALID_SCOPES: ContextScope[] = [
   'document',
   'sheet',
   'range',
+  'page',
 ]
 
 function asString(v: unknown): string | undefined {

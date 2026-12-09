@@ -112,6 +112,14 @@ function isError<T>(v: Resolved<T>): v is { error: string } {
   return typeof v === 'object' && v !== null && 'error' in v
 }
 
+/** An edit whose targets are resolved and validated, but whose mutations are
+ *  only queued when `apply` runs. Splitting validation from mutation is what
+ *  lets a rejected batch leave the document untouched. */
+interface PlannedEdit {
+  summary: string
+  apply: () => void | Promise<void>
+}
+
 function listIndices(indices: number[]): string {
   if (indices.length === 1) return `paragraph ${indices[0]}`
   if (indices.length <= 4) return `paragraphs ${indices.join(', ')}`
@@ -394,12 +402,25 @@ export class WordAdapter implements HostAdapter {
 
     return Word.run(async (context) => {
       const cache = new ParagraphCache(context)
-      const applied: string[] = []
 
+      // Pass 1 — resolve every target and validate every edit. Reads and syncs
+      // only: no mutation is queued, so refusing an edit here leaves the
+      // document exactly as it was. Word flushes whatever is queued when the
+      // run callback resolves, which is why validating while applying cannot
+      // work — a rejected batch used to commit the edits before the failure.
+      const plans: PlannedEdit[] = []
       for (const edit of edits) {
-        const outcome = await applyOne(context, cache, edit)
-        if (isError(outcome)) return { ok: false, summary: outcome.error }
-        applied.push(outcome)
+        const planned = await planOne(context, cache, edit)
+        if (isError(planned)) return { ok: false, summary: planned.error }
+        plans.push(planned)
+      }
+
+      // Pass 2 — queue every mutation against the targets validated above, then
+      // flush once so the whole batch is a single undo record.
+      const applied: string[] = []
+      for (const plan of plans) {
+        await plan.apply()
+        applied.push(plan.summary)
       }
 
       await context.sync()
@@ -538,33 +559,45 @@ export class WordAdapter implements HostAdapter {
 }
 
 /**
- * Apply one edit, returning a description of what it did.
+ * Validate one edit and capture what applying it will do.
  *
- * Split out of `applyEdits` so each kind stays readable; the caller owns the
+ * Split out of `applyEdits` so each kind stays readable; this function must
+ * only read. The caller queues every plan's mutations together and owns the
  * single trailing `sync()` that makes the batch one undo record.
  */
-async function applyOne(
+async function planOne(
   context: Word.RequestContext,
   cache: ParagraphCache,
   edit: Edit,
-): Promise<Resolved<string>> {
+): Promise<Resolved<PlannedEdit>> {
   switch (edit.kind) {
     case 'replaceSelection': {
-      const range = context.document.getSelection()
-      // insertText('Replace') on the range, not body-level replacement:
-      // it keeps the surrounding paragraph's formatting intact.
-      range.insertText(edit.text, Word.InsertLocation.replace)
-      return `replaced the selection (${edit.text.length} chars)`
+      return {
+        summary: `replaced the selection (${edit.text.length} chars)`,
+        apply: () => {
+          // insertText('Replace') on the range, not body-level replacement:
+          // it keeps the surrounding paragraph's formatting intact.
+          context.document.getSelection().insertText(edit.text, Word.InsertLocation.replace)
+        },
+      }
     }
 
     case 'insertAfter': {
-      context.document.getSelection().insertText(edit.text, Word.InsertLocation.after)
-      return `inserted ${edit.text.length} chars after the selection`
+      return {
+        summary: `inserted ${edit.text.length} chars after the selection`,
+        apply: () => {
+          context.document.getSelection().insertText(edit.text, Word.InsertLocation.after)
+        },
+      }
     }
 
     case 'insertBefore': {
-      context.document.getSelection().insertText(edit.text, Word.InsertLocation.before)
-      return `inserted ${edit.text.length} chars before the selection`
+      return {
+        summary: `inserted ${edit.text.length} chars before the selection`,
+        apply: () => {
+          context.document.getSelection().insertText(edit.text, Word.InsertLocation.before)
+        },
+      }
     }
 
     case 'replaceRange': {
@@ -579,8 +612,12 @@ async function applyOne(
       if (!target) {
         return { error: `Paragraph ${idx} does not exist (document has ${all.length}).` }
       }
-      target.insertText(edit.text, Word.InsertLocation.replace)
-      return `replaced paragraph ${idx}`
+      return {
+        summary: `replaced paragraph ${idx}`,
+        apply: () => {
+          target.insertText(edit.text, Word.InsertLocation.replace)
+        },
+      }
     }
 
     case 'addComment': {
@@ -588,8 +625,12 @@ async function applyOne(
       const all = await cache.all()
       const target = Number.isInteger(idx) ? all[idx] : undefined
       if (!target) return { error: `Cannot comment: paragraph ${edit.rangeId} not found.` }
-      target.getRange().insertComment(edit.text)
-      return `commented on paragraph ${idx}`
+      return {
+        summary: `commented on paragraph ${idx}`,
+        apply: () => {
+          target.getRange().insertComment(edit.text)
+        },
+      }
     }
 
     case 'applyFormatting': {
@@ -600,7 +641,7 @@ async function applyOne(
       if (!Number.isInteger(idx) || idx < 0) {
         return { error: `Cannot format: paragraph ${edit.rangeId} not found.` }
       }
-      return applyOne(context, cache, {
+      return planOne(context, cache, {
         kind: 'formatText',
         target: { kind: 'paragraphs', paragraphs: [idx] },
         formatting: edit.formatting as TextFormatting,
@@ -615,29 +656,37 @@ async function applyOne(
         needsParagraphProps(edit.formatting),
       )
       if (isError(scope)) return scope
-      for (const range of scope.ranges) applyFont(range.font, edit.formatting)
-      for (const paragraph of scope.paragraphs) applyParagraphProps(paragraph, edit.formatting)
       const what = describeFormatting(edit.formatting)
-      return `formatted ${scope.label}${what ? ` (${what})` : ''}`
+      return {
+        summary: `formatted ${scope.label}${what ? ` (${what})` : ''}`,
+        apply: () => {
+          for (const range of scope.ranges) applyFont(range.font, edit.formatting)
+          for (const paragraph of scope.paragraphs) applyParagraphProps(paragraph, edit.formatting)
+        },
+      }
     }
 
     case 'insertParagraph': {
       const anchor = await resolveAnchor(context, cache, edit.at)
       if (isError(anchor)) return anchor
-      const created = anchor.paragraph
-        ? anchor.paragraph.insertParagraph(edit.text, Word.InsertLocation.after)
-        : context.document.body.insertParagraph(
-            edit.text,
-            anchor.atStart ? Word.InsertLocation.start : Word.InsertLocation.end,
-          )
-      if (edit.style) {
-        const style = resolveStyle(edit.style)
-        if (style.builtIn) created.styleBuiltIn = style.builtIn
-        else if (style.custom) created.style = style.custom
+      return {
+        summary: `inserted a paragraph ${anchor.label}`,
+        apply: () => {
+          const created = anchor.paragraph
+            ? anchor.paragraph.insertParagraph(edit.text, Word.InsertLocation.after)
+            : context.document.body.insertParagraph(
+                edit.text,
+                anchor.atStart ? Word.InsertLocation.start : Word.InsertLocation.end,
+              )
+          if (edit.style) {
+            const style = resolveStyle(edit.style)
+            if (style.builtIn) created.styleBuiltIn = style.builtIn
+            else if (style.custom) created.style = style.custom
+          }
+          // Every index past the insertion point has shifted.
+          cache.invalidate()
+        },
       }
-      // Every index past the insertion point has shifted.
-      cache.invalidate()
-      return `inserted a paragraph ${anchor.label}`
     }
 
     case 'deleteParagraphs': {
@@ -645,30 +694,41 @@ async function applyOne(
       const ordered = [...edit.paragraphs].sort((a, b) => b - a)
       const paragraphs = await pickParagraphs(cache, ordered, 'delete')
       if (isError(paragraphs)) return paragraphs
-      for (const p of paragraphs) p.delete()
-      cache.invalidate()
-      return `deleted ${listIndices([...edit.paragraphs].sort((a, b) => a - b))}`
+      return {
+        summary: `deleted ${listIndices([...edit.paragraphs].sort((a, b) => a - b))}`,
+        apply: () => {
+          for (const p of paragraphs) p.delete()
+          cache.invalidate()
+        },
+      }
     }
 
     case 'setList': {
       const paragraphs = await pickParagraphs(cache, edit.paragraphs, 'make a list from')
       if (isError(paragraphs)) return paragraphs
-      if (edit.listType === 'none') {
-        for (const p of paragraphs) p.detachFromList()
-        return `removed list formatting from ${listIndices(edit.paragraphs)}`
-      }
-      // Word's list levels are zero-based; the tool takes 1 for the top level.
-      const level = Math.max(0, Math.min(8, (edit.level ?? 1) - 1))
-      const list = paragraphs[0].startNewList()
-      list.load('id')
-      await context.sync()
-      if (edit.listType === 'bullet') list.setLevelBullet(level, Word.ListBullet.solid)
-      else list.setLevelNumbering(level, Word.ListNumbering.arabic)
-      // The rest join the list the first one started, so they number as one
-      // list rather than restarting at 1 apiece.
-      for (const p of paragraphs.slice(1)) p.attachToList(list.id, level)
       const kind = edit.listType === 'bullet' ? 'bulleted' : 'numbered'
-      return `made ${listIndices(edit.paragraphs)} a ${kind} list`
+      return {
+        summary:
+          edit.listType === 'none'
+            ? `removed list formatting from ${listIndices(edit.paragraphs)}`
+            : `made ${listIndices(edit.paragraphs)} a ${kind} list`,
+        apply: async () => {
+          if (edit.listType === 'none') {
+            for (const p of paragraphs) p.detachFromList()
+            return
+          }
+          // Word's list levels are zero-based; the tool takes 1 for the top level.
+          const level = Math.max(0, Math.min(8, (edit.level ?? 1) - 1))
+          const list = paragraphs[0].startNewList()
+          list.load('id')
+          await context.sync()
+          if (edit.listType === 'bullet') list.setLevelBullet(level, Word.ListBullet.solid)
+          else list.setLevelNumbering(level, Word.ListNumbering.arabic)
+          // The rest join the list the first one started, so they number as one
+          // list rather than restarting at 1 apiece.
+          for (const p of paragraphs.slice(1)) p.attachToList(list.id, level)
+        },
+      }
     }
 
     case 'insertTable': {
@@ -682,25 +742,29 @@ async function applyOne(
       )
       const anchor = await resolveAnchor(context, cache, edit.at)
       if (isError(anchor)) return anchor
-      const table = anchor.paragraph
-        ? anchor.paragraph.insertTable(
-            values.length,
-            columnCount,
-            Word.InsertLocation.after,
-            values,
-          )
-        : context.document.body.insertTable(
-            values.length,
-            columnCount,
-            anchor.atStart ? Word.InsertLocation.start : Word.InsertLocation.end,
-            values,
-          )
-      table.headerRowCount = edit.headerRow === false ? 0 : 1
-      const style = resolveStyle(edit.style ?? 'GridTable4_Accent1')
-      if (style.builtIn) table.styleBuiltIn = style.builtIn
-      else if (style.custom) table.style = style.custom
-      cache.invalidate()
-      return `inserted a ${values.length}×${columnCount} table ${anchor.label}`
+      return {
+        summary: `inserted a ${values.length}×${columnCount} table ${anchor.label}`,
+        apply: () => {
+          const table = anchor.paragraph
+            ? anchor.paragraph.insertTable(
+                values.length,
+                columnCount,
+                Word.InsertLocation.after,
+                values,
+              )
+            : context.document.body.insertTable(
+                values.length,
+                columnCount,
+                anchor.atStart ? Word.InsertLocation.start : Word.InsertLocation.end,
+                values,
+              )
+          table.headerRowCount = edit.headerRow === false ? 0 : 1
+          const style = resolveStyle(edit.style ?? 'GridTable4_Accent1')
+          if (style.builtIn) table.styleBuiltIn = style.builtIn
+          else if (style.custom) table.style = style.custom
+          cache.invalidate()
+        },
+      }
     }
 
     case 'insertBreak': {
@@ -710,16 +774,20 @@ async function applyOne(
       }
       const anchor = await resolveAnchor(context, cache, edit.at)
       if (isError(anchor)) return anchor
-      if (anchor.paragraph) {
-        anchor.paragraph.insertBreak(breakType, Word.InsertLocation.after)
-      } else {
-        context.document.body.insertBreak(
-          breakType,
-          anchor.atStart ? Word.InsertLocation.start : Word.InsertLocation.end,
-        )
+      return {
+        summary: `inserted a ${edit.breakType} break ${anchor.label}`,
+        apply: () => {
+          if (anchor.paragraph) {
+            anchor.paragraph.insertBreak(breakType, Word.InsertLocation.after)
+          } else {
+            context.document.body.insertBreak(
+              breakType,
+              anchor.atStart ? Word.InsertLocation.start : Word.InsertLocation.end,
+            )
+          }
+          cache.invalidate()
+        },
       }
-      cache.invalidate()
-      return `inserted a ${edit.breakType} break ${anchor.label}`
     }
 
     case 'insertHyperlink': {
@@ -729,15 +797,21 @@ async function applyOne(
       }
       const scope = await resolveScope(context, cache, edit.target, false)
       if (isError(scope)) return scope
-      for (const range of scope.ranges) {
-        // insertText returns the range covering the new text; the original
-        // proxy no longer describes what is on the page, so the link has to go
-        // on the returned one or it lands on stale coordinates.
-        const linked = edit.text ? range.insertText(edit.text, Word.InsertLocation.replace) : range
-        linked.hyperlink = url
-        linked.styleBuiltIn = 'Hyperlink'
+      return {
+        summary: `linked ${scope.label} to ${url}`,
+        apply: () => {
+          for (const range of scope.ranges) {
+            // insertText returns the range covering the new text; the original
+            // proxy no longer describes what is on the page, so the link has to
+            // go on the returned one or it lands on stale coordinates.
+            const linked = edit.text
+              ? range.insertText(edit.text, Word.InsertLocation.replace)
+              : range
+            linked.hyperlink = url
+            linked.styleBuiltIn = 'Hyperlink'
+          }
+        },
       }
-      return `linked ${scope.label} to ${url}`
     }
 
     case 'replaceAll': {
@@ -757,9 +831,13 @@ async function applyOne(
       const hits = results.items
       if (hits.length === 0)
         return { error: `No occurrences of "${needle}" — nothing was changed.` }
-      for (const hit of hits) hit.insertText(edit.replace, Word.InsertLocation.replace)
-      cache.invalidate()
-      return `replaced ${hits.length} occurrence${hits.length === 1 ? '' : 's'} of "${needle}"`
+      return {
+        summary: `replaced ${hits.length} occurrence${hits.length === 1 ? '' : 's'} of "${needle}"`,
+        apply: () => {
+          for (const hit of hits) hit.insertText(edit.replace, Word.InsertLocation.replace)
+          cache.invalidate()
+        },
+      }
     }
 
     case 'setHeaderFooter': {
@@ -767,21 +845,25 @@ async function applyOne(
       sections.load('items')
       await context.sync()
       if (sections.items.length === 0) return { error: 'This document has no sections.' }
-      for (const section of sections.items) {
-        const part =
-          edit.part === 'header' ? section.getHeader('Primary') : section.getFooter('Primary')
-        part.clear()
-        const paragraph = part.insertParagraph(edit.text, Word.InsertLocation.start)
-        if (edit.alignment) paragraph.alignment = wordAlignment(edit.alignment)
-        if (edit.pageNumber) {
-          // A literal page number would be wrong on every page but one, so this
-          // has to be a field. Needs a recent Word build (WordApi 1.5).
-          if (edit.text) paragraph.insertText(' ', Word.InsertLocation.end)
-          paragraph.getRange().insertField(Word.InsertLocation.end, Word.FieldType.page)
-        }
-      }
       const count = sections.items.length
-      return `set the ${edit.part} on ${count} section${count === 1 ? '' : 's'}`
+      return {
+        summary: `set the ${edit.part} on ${count} section${count === 1 ? '' : 's'}`,
+        apply: () => {
+          for (const section of sections.items) {
+            const part =
+              edit.part === 'header' ? section.getHeader('Primary') : section.getFooter('Primary')
+            part.clear()
+            const paragraph = part.insertParagraph(edit.text, Word.InsertLocation.start)
+            if (edit.alignment) paragraph.alignment = wordAlignment(edit.alignment)
+            if (edit.pageNumber) {
+              // A literal page number would be wrong on every page but one, so
+              // this has to be a field. Needs a recent Word build (WordApi 1.5).
+              if (edit.text) paragraph.insertText(' ', Word.InsertLocation.end)
+              paragraph.getRange().insertField(Word.InsertLocation.end, Word.FieldType.page)
+            }
+          }
+        },
+      }
     }
 
     case 'setPageSetup': {
@@ -798,9 +880,13 @@ async function applyOne(
       await context.sync()
       const patched = patchPageSetup(ooxml.value, edit.setup)
       if ('error' in patched) return { error: patched.error }
-      body.insertOoxml(patched.xml, Word.InsertLocation.replace)
-      cache.invalidate()
-      return `set ${patched.changed.join(' and ')}`
+      return {
+        summary: `set ${patched.changed.join(' and ')}`,
+        apply: () => {
+          body.insertOoxml(patched.xml, Word.InsertLocation.replace)
+          cache.invalidate()
+        },
+      }
     }
 
     default:

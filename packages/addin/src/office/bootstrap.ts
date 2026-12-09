@@ -140,14 +140,24 @@ export async function bootstrap(): Promise<OfficeBootstrapResult> {
   })
 }
 
+let colorSchemeCleanup: (() => void) | null = null
+
 function listenToPrefersColorScheme(): void {
   if (typeof window === 'undefined' || !window.matchMedia) return
+  // Boot can run more than once (retry/re-init); without removing the previous
+  // listener each pass would stack another one on the same media query.
+  colorSchemeCleanup?.()
   const mq = window.matchMedia('(prefers-color-scheme: dark)')
   const onChange = (e: MediaQueryListEvent) => {
     if (office()?.context?.officeTheme) return
     _theme = { isDark: e.matches }
     applyThemeClass(_theme.isDark)
   }
-  if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onChange)
-  else mq.addListener(onChange)
+  if (typeof mq.addEventListener === 'function') {
+    mq.addEventListener('change', onChange)
+    colorSchemeCleanup = () => mq.removeEventListener('change', onChange)
+  } else {
+    mq.addListener(onChange)
+    colorSchemeCleanup = () => mq.removeListener(onChange)
+  }
 }

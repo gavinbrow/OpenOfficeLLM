@@ -12,7 +12,6 @@
 // that bug, so it is asserted in both the dev and packaged shapes.
 
 import { describe, it, expect, afterEach, vi } from 'vitest'
-import path from 'node:path'
 import { autostartCommand } from '../register.js'
 
 const realArgv = process.argv
@@ -36,9 +35,11 @@ describe('autostartCommand', () => {
   })
 
   it('includes the script path under node, still with --background', () => {
+    // autostartCommand() is a Windows command builder, so it resolves the
+    // script with path.win32 even when this test runs on macOS/Linux.
     stubProcess('C:\\Program Files\\nodejs\\node.exe', 'C:\\src\\dist\\index.cjs')
     expect(autostartCommand()).toBe(
-      `"C:\\Program Files\\nodejs\\node.exe" "${path.resolve('C:\\src\\dist\\index.cjs')}" --background`,
+      '"C:\\Program Files\\nodejs\\node.exe" "C:\\src\\dist\\index.cjs" --background',
     )
   })
 

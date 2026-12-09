@@ -34,7 +34,9 @@ describe('ContentBlock', () => {
       { type: 'text', text: 'a' },
       { type: 'image', mimeType: 'image/png', data: 'AAA' },
     ]
-    const texts = blocks.filter((b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text')
+    const texts = blocks.filter(
+      (b): b is Extract<ContentBlock, { type: 'text' }> => b.type === 'text',
+    )
     expect(texts).toHaveLength(1)
     expect(texts[0].text).toBe('a')
   })
@@ -83,7 +85,7 @@ describe('ChatMessage.content', () => {
       ],
     }
     expect(Array.isArray(msg.content)).toBe(true)
-    expect((msg.content as ContentBlock[])).toHaveLength(2)
+    expect(msg.content as ContentBlock[]).toHaveLength(2)
   })
 })
 

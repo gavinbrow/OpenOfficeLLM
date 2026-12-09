@@ -30,11 +30,7 @@ describe('extractText', () => {
   })
 
   it('returns kind image with empty text for image/* mime types', async () => {
-    const out = await extractText(
-      Buffer.from([0x89, 0x50, 0x4e, 0x47]),
-      'photo.png',
-      'image/png',
-    )
+    const out = await extractText(Buffer.from([0x89, 0x50, 0x4e, 0x47]), 'photo.png', 'image/png')
     expect(out.kind).toBe('image')
     expect(out.text).toBe('')
     expect(out.truncated).toBe(false)

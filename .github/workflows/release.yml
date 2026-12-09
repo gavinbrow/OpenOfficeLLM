@@ -94,7 +94,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          draft: true
+          # Published, not draft: releases/latest ignores drafts, which is what
+          # both the in-app updater and scripts/install-macos.sh read.
+          draft: false
           files: |
             dist/**/OpenOfficeLLM-Setup-*.exe
             dist/**/OpenOfficeLLM-*-win.zip

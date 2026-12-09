@@ -136,6 +136,36 @@ describe('WordAdapter.applyEdits', () => {
     expect(result.ok).toBe(true)
     expect(state.selectionEdits).toHaveLength(0)
   })
+
+  // Word.run flushes queued commands when the callback resolves, so validating
+  // while applying used to commit the earlier edits of a rejected batch.
+  it('applies nothing when any edit in the batch is rejected', async () => {
+    const state = installWordMock({ paragraphs: sampleDoc() })
+    const result = await new WordAdapter().applyEdits([
+      { kind: 'replaceRange', rangeId: '0', text: 'Changed' },
+      { kind: 'replaceRange', rangeId: '99', text: 'nope' },
+    ])
+    expect(result.ok).toBe(false)
+    expect(state.paragraphs[0].text).toBe('Quarterly Report')
+  })
+
+  // The same flush made a retry after a rejection insert twice.
+  it('does not double-insert when a rejected batch is retried', async () => {
+    const adapter = new WordAdapter()
+    const state = installWordMock({ paragraphs: sampleDoc() })
+    const rejected = await adapter.applyEdits([
+      { kind: 'insertParagraph', at: 'end', text: 'Appendix' },
+      { kind: 'deleteParagraphs', paragraphs: [99] },
+    ])
+    expect(rejected.ok).toBe(false)
+    expect(state.paragraphs).toHaveLength(5)
+
+    const retried = await adapter.applyEdits([
+      { kind: 'insertParagraph', at: 'end', text: 'Appendix' },
+    ])
+    expect(retried.ok).toBe(true)
+    expect(state.paragraphs.filter((p) => p.text === 'Appendix')).toHaveLength(1)
+  })
 })
 
 describe('WordAdapter formatting', () => {

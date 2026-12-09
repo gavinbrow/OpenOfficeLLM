@@ -19,4 +19,7 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run lint
+      - run: npm run format:check
       - run: npm test
+      # TODO P7.31: catch bundling/SEA regressions in CI, not only at release.
+      - run: npm run build:all

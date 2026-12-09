@@ -30,6 +30,11 @@ interface ServerState {
   /** Consecutive start failures, for backoff. */
   failures: number
   nextRetryAt: number
+  /** Bumped whenever a start or stop begins. A start that completes after a
+   *  newer stop/start must not assign its client: doing so resurrects a child
+   *  process nobody is tracking, and the new state would point at a server the
+   *  user just disabled. */
+  generation: number
 }
 
 const servers = new Map<string, ServerState>()
@@ -76,6 +81,7 @@ function stateFor(cfg: McpServerConfig): ServerState {
     tools: [],
     failures: 0,
     nextRetryAt: 0,
+    generation: 0,
   }
   servers.set(cfg.id, fresh)
   return fresh
@@ -85,18 +91,36 @@ async function startServer(state: ServerState): Promise<void> {
   if (state.status === 'ready' || state.status === 'starting') return
   if (Date.now() < state.nextRetryAt) return
 
+  // Capture the generation this start belongs to. `stopServer` bumps it, so a
+  // stop that arrives while `client.start()` is still in flight makes this
+  // whole start a no-op once it resumes.
+  const myGeneration = ++state.generation
   state.status = 'starting'
   state.error = undefined
   const client = new McpClient(state.cfg)
   try {
     await client.start()
-    state.tools = await client.listTools()
+    if (state.generation !== myGeneration) {
+      // Cancelled while starting: close the child we just spawned instead of
+      // assigning it. Without this the process outlives the server entry and
+      // holds its port/handles forever.
+      await client.close().catch(() => undefined)
+      return
+    }
+    const tools = await client.listTools()
+    if (state.generation !== myGeneration) {
+      await client.close().catch(() => undefined)
+      return
+    }
+    state.tools = tools
     state.client = client
     state.status = 'ready'
     state.failures = 0
     logger.info({ msg: 'mcp server ready', server: state.cfg.id, tools: state.tools.length })
   } catch (e) {
     await client.close().catch(() => undefined)
+    // A failure from a cancelled start says nothing about the current state.
+    if (state.generation !== myGeneration) return
     state.client = null
     state.tools = []
     state.status = 'error'
@@ -118,6 +142,9 @@ async function startServer(state: ServerState): Promise<void> {
 }
 
 async function stopServer(state: ServerState): Promise<void> {
+  // Invalidate any in-flight start before clearing the client. The start's
+  // continuation checks this counter and closes its own child.
+  state.generation++
   if (state.client) await state.client.close().catch(() => undefined)
   state.client = null
   state.tools = []

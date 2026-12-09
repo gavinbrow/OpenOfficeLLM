@@ -59,6 +59,17 @@ export interface ContextState {
   toAttachments: () => AttachmentRef[]
 }
 
+/** Release the object URL behind a thumbnail. Best-effort: the URL may already
+ *  be gone, and a failed revoke must never block removing the chip. */
+function revokeThumb(item: ContextItem): void {
+  if (!item.thumbUrl) return
+  try {
+    URL.revokeObjectURL(item.thumbUrl)
+  } catch {
+    /* ignore — best-effort cleanup */
+  }
+}
+
 export const useContextStore = create<ContextState>((set, get) => ({
   items: [],
   add: (item) =>
@@ -68,7 +79,19 @@ export const useContextStore = create<ContextState>((set, get) => ({
         : [...s.items, item],
     })),
   remove: (id) => set((s) => ({ items: s.items.filter((i) => i.id !== id) })),
-  clear: () => set({ items: [] }),
+  clear: () => {
+    // Attachments live on the host, keyed by id. Dropping the chips without
+    // telling the host would orphan those blobs until some future sweep, so
+    // every attachment item is deleted the same way an individual remove is.
+    const attachments = get().items.filter(
+      (i) => i.kind === 'text-attachment' || i.kind === 'image-attachment',
+    )
+    set({ items: [] })
+    for (const item of attachments) {
+      revokeThumb(item)
+      void deleteAttachment(item.id).catch(() => {})
+    }
+  },
   totalTokens: () => get().items.reduce((sum, i) => sum + (i.tokenEstimate || 0), 0),
   toDocumentContext: () => {
     // Only live-document items belong in the DocumentContext. Attachments
@@ -105,13 +128,7 @@ export const useContextStore = create<ContextState>((set, get) => ({
     if (!item || (item.kind !== 'text-attachment' && item.kind !== 'image-attachment')) return
     // Revoke the object URL so the browser can free the underlying blob. A
     // failed revoke is harmless (the URL may already be gone) — swallow it.
-    if (item.thumbUrl) {
-      try {
-        URL.revokeObjectURL(item.thumbUrl)
-      } catch {
-        /* ignore — best-effort cleanup */
-      }
-    }
+    revokeThumb(item)
     set((s) => ({ items: s.items.filter((i) => i.id !== id) }))
     // Best-effort host delete; don't block the UI on failure. A dropped network
     // here just leaves an orphaned blob on the host, which is preferable to a

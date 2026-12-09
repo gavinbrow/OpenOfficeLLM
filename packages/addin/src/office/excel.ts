@@ -17,7 +17,8 @@ import {
 
 /** Rows sent verbatim before sampling kicks in. */
 const FULL_ROW_LIMIT = 200
-/** Rows from each end once sampling is active. */
+/** Body rows from each end once sampling is active (the head also carries the
+ *  header row). */
 const SAMPLE_HEAD = 60
 const SAMPLE_TAIL = 20
 /** Hard ceiling on cells read in one go, whatever the row count. */
@@ -110,7 +111,7 @@ export class ExcelAdapter implements HostAdapter {
       const meaningfulSelection = selected.rowCount * selected.columnCount > 1
       const target = scope === 'range' && meaningfulSelection ? selected : sheet.getUsedRange(true)
 
-      target.load('address,rowCount,columnCount')
+      target.load('address,rowCount,columnCount,rowIndex,columnIndex')
       await context.sync()
 
       const totalRows = target.rowCount ?? 0
@@ -129,7 +130,11 @@ export class ExcelAdapter implements HostAdapter {
       const sampled = totalRows > FULL_ROW_LIMIT || totalRows * totalCols > MAX_CELLS
       let headerRow: unknown[] = []
       let bodyRows: unknown[][] = []
+      let tailRows: unknown[][] = []
       let formulaRows: unknown[][] = []
+      let headRowCount = totalRows
+      let tailRowCount = 0
+      let omittedRows = 0
 
       if (!sampled) {
         target.load('values,formulas')
@@ -141,33 +146,45 @@ export class ExcelAdapter implements HostAdapter {
       } else {
         // Read only the slices we will actually send. Loading the full range and
         // slicing in JS defeats the point — the cost is in the marshalling.
-        const head = target.getRow(0).getResizedRange(Math.min(SAMPLE_HEAD, totalRows - 1), 0)
-        const tail = target
-          .getRow(Math.max(0, totalRows - SAMPLE_TAIL))
-          .getResizedRange(Math.min(SAMPLE_TAIL - 1, totalRows - 1), 0)
+        //
+        // The head is the header plus SAMPLE_HEAD body rows, clamped to the
+        // sheet. The tail starts at or below the head, so a wide-but-short
+        // sheet (many columns, few rows) can never send the same rows twice.
+        headRowCount = Math.min(totalRows, SAMPLE_HEAD + 1)
+        const head = target.getRow(0).getResizedRange(headRowCount - 1, 0)
+        const tailStart = Math.max(headRowCount, totalRows - SAMPLE_TAIL)
+        tailRowCount = totalRows - tailStart
+        const tail =
+          tailRowCount > 0 ? target.getRow(tailStart).getResizedRange(tailRowCount - 1, 0) : null
         head.load('values,formulas')
-        tail.load('values')
+        tail?.load('values')
         await context.sync()
         const headValues = (head.values ?? []) as unknown[][]
         headerRow = headValues[0] ?? []
         bodyRows = headValues.slice(1)
         formulaRows = (head.formulas ?? []) as unknown[][]
-        const tailValues = (tail.values ?? []) as unknown[][]
-        if (tailValues.length > 0) {
-          bodyRows = [...bodyRows, ['…'], ...tailValues]
-        }
+        if (tail) tailRows = (tail.values ?? []) as unknown[][]
+        omittedRows = totalRows - headRowCount - tailRowCount
       }
 
-      const csv = [toCsvRow(headerRow), ...bodyRows.map((r) => toCsvRow(r))].join('\n')
+      // A row of ellipses marks the rows the sample skipped. It is a visual
+      // separator, not data, so it must never reach the schema.
+      const csvRows =
+        omittedRows > 0 ? [...bodyRows, ['…'], ...tailRows] : [...bodyRows, ...tailRows]
+      const csv = [toCsvRow(headerRow), ...csvRows.map((r) => toCsvRow(r))].join('\n')
 
       // Formulas are the interesting part of a spreadsheet and values alone
-      // hide them. Include the distinct ones seen in the sample.
+      // hide them. Include the distinct ones seen in the sample. Row 0 here is
+      // the range's first row, not the sheet's, so offset by the range origin
+      // to report an address the model can use against the sheet.
+      const baseRow = target.rowIndex ?? 0
+      const baseCol = target.columnIndex ?? 0
       const formulas = new Set<string>()
       formulaRows.forEach((row, rIdx) => {
         row.forEach((f, cIdx) => {
           const s = cellToString(f)
           if (s.startsWith('=')) {
-            formulas.add(`${columnLetter(cIdx)}${rIdx + 1}: ${s}`)
+            formulas.add(`${columnLetter(baseCol + cIdx)}${baseRow + rIdx + 1}: ${s}`)
           }
         })
       })
@@ -176,9 +193,10 @@ export class ExcelAdapter implements HostAdapter {
           ? `\n\nFormulas in the sampled rows:\n${[...formulas].slice(0, 40).join('\n')}`
           : ''
 
-      const rangeNote = sampled
-        ? `\n\n[showing ${SAMPLE_HEAD} rows from the top and ${SAMPLE_TAIL} from the bottom of ${totalRows} total]`
-        : ''
+      const rangeNote =
+        sampled && omittedRows > 0
+          ? `\n\n[showing the first ${headRowCount} rows and the last ${tailRowCount} of ${totalRows} total]`
+          : ''
 
       const text = `Range ${target.address}\n${csv}${formulaNote}${rangeNote}`
       return {
@@ -186,7 +204,7 @@ export class ExcelAdapter implements HostAdapter {
         scope,
         text,
         outline,
-        schema: buildSchema(headerRow, bodyRows),
+        schema: buildSchema(headerRow, [...bodyRows, ...tailRows]),
         totalRows,
         tokenEstimate: estimateTokens(text),
       }
@@ -197,74 +215,24 @@ export class ExcelAdapter implements HostAdapter {
     if (edits.length === 0) return { ok: true, summary: 'No changes to apply.' }
 
     return Excel.run(async (context) => {
-      const applied: string[] = []
+      // Pass 1 — resolve every target and validate every edit. Reads and syncs
+      // only: Excel flushes queued commands when the run callback resolves, so
+      // returning { ok: false } from the applying loop would still commit the
+      // earlier edits (and a mid-batch sync would commit them even sooner).
+      // Nothing is queued until every edit has passed validation.
+      const plans: ExcelEditPlan[] = []
       for (const edit of edits) {
-        switch (edit.kind) {
-          case 'setCellValues': {
-            const sheet = resolveSheet(context, edit.sheet)
-            for (const cell of edit.cells) {
-              if (!isValidAddress(cell.cell)) {
-                return { ok: false, summary: `Invalid cell address: ${cell.cell}` }
-              }
-              sheet.getRange(cell.cell).values = [[cell.value]]
-            }
-            applied.push(`set ${edit.cells.length} value(s) on ${edit.sheet || 'the active sheet'}`)
-            break
-          }
-          case 'setCellFormulas': {
-            const sheet = resolveSheet(context, edit.sheet)
-            // Refuse to clobber an existing formula unless the model is
-            // overwriting the same cell it just read (P4.16). Read first.
-            const targets = edit.cells.filter((c) => isValidAddress(c.cell))
-            if (targets.length !== edit.cells.length) {
-              return { ok: false, summary: 'One or more cell addresses were invalid.' }
-            }
-            const ranges = targets.map((c) => {
-              const r = sheet.getRange(c.cell)
-              r.load('formulas')
-              return r
-            })
-            await context.sync()
-            const clobbered = ranges
-              .map((r, i) => ({
-                addr: targets[i].cell,
-                existing: cellToString(r.formulas?.[0]?.[0]),
-              }))
-              .filter((x) => x.existing.startsWith('='))
-            if (clobbered.length > 0) {
-              return {
-                ok: false,
-                summary: `Refused: ${clobbered
-                  .map((c) => `${c.addr} already contains ${c.existing}`)
-                  .join(', ')}. Ask the user to confirm before overwriting existing formulas.`,
-              }
-            }
-            targets.forEach((c, i) => {
-              ranges[i].formulas = [[c.formula]]
-            })
-            applied.push(`wrote ${targets.length} formula(s)`)
-            break
-          }
-          case 'applyFormatting': {
-            const sheet = context.workbook.worksheets.getActiveWorksheet()
-            if (!isValidAddress(edit.rangeId)) {
-              return { ok: false, summary: `Invalid range: ${edit.rangeId}` }
-            }
-            const range = sheet.getRange(edit.rangeId)
-            const f = edit.formatting as Record<string, unknown>
-            if (typeof f.bold === 'boolean') range.format.font.bold = f.bold
-            if (typeof f.italic === 'boolean') range.format.font.italic = f.italic
-            if (typeof f.color === 'string') range.format.font.color = f.color
-            if (typeof f.fill === 'string') range.format.fill.color = f.fill
-            if (typeof f.numberFormat === 'string') {
-              range.numberFormat = [[f.numberFormat]]
-            }
-            applied.push(`formatted ${edit.rangeId}`)
-            break
-          }
-          default:
-            return { ok: false, summary: `${edit.kind} is not supported in Excel.` }
-        }
+        const planned = await planEdit(context, edit)
+        if ('error' in planned) return { ok: false, summary: planned.error }
+        plans.push(planned)
+      }
+
+      // Pass 2 — queue every mutation and flush once, so the batch is one undo
+      // record.
+      const applied: string[] = []
+      for (const plan of plans) {
+        plan.apply()
+        applied.push(plan.summary)
       }
       await context.sync()
       return { ok: true, summary: `Applied: ${applied.join('; ')}.` }
@@ -338,6 +306,103 @@ export class ExcelAdapter implements HostAdapter {
       }
       return hits
     })
+  }
+}
+
+/** A validated Excel edit: its targets resolved, its mutations queued only by
+ *  `apply`. */
+interface ExcelEditPlan {
+  summary: string
+  apply: () => void
+}
+
+/**
+ * Validate one edit and capture what applying it will do.
+ *
+ * This function may read and sync, but must never queue a mutation: the caller
+ * validates every edit in the batch first, so refusing one leaves the sheet
+ * untouched. The caller owns the single trailing sync that makes the batch one
+ * undo record.
+ */
+async function planEdit(
+  context: Excel.RequestContext,
+  edit: Edit,
+): Promise<ExcelEditPlan | { error: string }> {
+  switch (edit.kind) {
+    case 'setCellValues': {
+      const sheet = resolveSheet(context, edit.sheet)
+      for (const cell of edit.cells) {
+        if (!isValidAddress(cell.cell)) {
+          return { error: `Invalid cell address: ${cell.cell}` }
+        }
+      }
+      const writes = edit.cells.map((cell) => ({ range: sheet.getRange(cell.cell), cell }))
+      return {
+        summary: `set ${edit.cells.length} value(s) on ${edit.sheet || 'the active sheet'}`,
+        apply: () => {
+          for (const { range, cell } of writes) range.values = [[cell.value]]
+        },
+      }
+    }
+    case 'setCellFormulas': {
+      const sheet = resolveSheet(context, edit.sheet)
+      // Refuse to clobber an existing formula unless the model is overwriting
+      // the same cell it just read (P4.16). This read happens before any
+      // mutation is queued, so a refusal applies nothing.
+      const targets = edit.cells.filter((c) => isValidAddress(c.cell))
+      if (targets.length !== edit.cells.length) {
+        return { error: 'One or more cell addresses were invalid.' }
+      }
+      const ranges = targets.map((c) => {
+        const r = sheet.getRange(c.cell)
+        r.load('formulas')
+        return r
+      })
+      await context.sync()
+      const clobbered = ranges
+        .map((r, i) => ({
+          addr: targets[i].cell,
+          existing: cellToString(r.formulas?.[0]?.[0]),
+        }))
+        .filter((x) => x.existing.startsWith('='))
+      if (clobbered.length > 0) {
+        return {
+          error: `Refused: ${clobbered
+            .map((c) => `${c.addr} already contains ${c.existing}`)
+            .join(', ')}. Ask the user to confirm before overwriting existing formulas.`,
+        }
+      }
+      return {
+        summary: `wrote ${targets.length} formula(s)`,
+        apply: () => {
+          targets.forEach((c, i) => {
+            ranges[i].formulas = [[c.formula]]
+          })
+        },
+      }
+    }
+    case 'applyFormatting': {
+      const sheet = context.workbook.worksheets.getActiveWorksheet()
+      if (!isValidAddress(edit.rangeId)) {
+        return { error: `Invalid range: ${edit.rangeId}` }
+      }
+      const range = sheet.getRange(edit.rangeId)
+      const f = edit.formatting as Record<string, unknown>
+      return {
+        summary: `formatted ${edit.rangeId}`,
+        apply: () => {
+          if (typeof f.bold === 'boolean') range.format.font.bold = f.bold
+          if (typeof f.italic === 'boolean') range.format.font.italic = f.italic
+          if (typeof f.color === 'string') range.format.font.color = f.color
+          if (typeof f.fill === 'string') range.format.fill.color = f.fill
+          if (typeof f.numberFormat === 'string') {
+            range.numberFormat = [[f.numberFormat]]
+          }
+        },
+      }
+    }
+    default:
+      return { error: `${edit.kind} is not supported in Excel.` }
   }
 }
 

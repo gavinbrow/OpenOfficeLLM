@@ -5,7 +5,13 @@
 // model was told nothing about the document, so "what is in this document"
 // truthfully answered that no document had been provided.
 
-import type { ChatMessage, ChatRequest, ContentBlock, DocumentContext, EditMode } from '@openofficellm/shared'
+import type {
+  ChatMessage,
+  ChatRequest,
+  ContentBlock,
+  DocumentContext,
+  EditMode,
+} from '@openofficellm/shared'
 import { getMeta, getBytes, extractTextOcr } from './attachments/index.js'
 import { logger } from './logging.js'
 
@@ -289,7 +295,9 @@ interface BuildAttachmentOptions {
  * can be appended to the system prompt, and before `withSystemPrompt` so
  * image blocks can be injected into the first user message.
  */
-export async function buildAttachmentPayload(opts: BuildAttachmentOptions): Promise<AttachmentPayload> {
+export async function buildAttachmentPayload(
+  opts: BuildAttachmentOptions,
+): Promise<AttachmentPayload> {
   const { req, visionCapable } = opts
   const refs = req.attachments ?? []
   if (refs.length === 0) return { systemSection: null, imageBlocks: [] }
@@ -332,11 +340,15 @@ export async function buildAttachmentPayload(opts: BuildAttachmentOptions): Prom
             if (ocrText.trim()) {
               textSections.push(renderAttachmentFileSection(ref.fileName, ocrText))
             } else {
-              textSections.push(renderAttachmentFileSection(ref.fileName, '(OCR found no text in this image.)'))
+              textSections.push(
+                renderAttachmentFileSection(ref.fileName, '(OCR found no text in this image.)'),
+              )
             }
           } catch (e) {
             logger.warn({ msg: 'ocr failed', id: ref.id, error: String((e as Error).message ?? e) })
-            textSections.push(renderAttachmentFileSection(ref.fileName, '(OCR failed on this image.)'))
+            textSections.push(
+              renderAttachmentFileSection(ref.fileName, '(OCR failed on this image.)'),
+            )
           }
         }
       }

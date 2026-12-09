@@ -84,6 +84,57 @@ describe('ExcelAdapter.getContext', () => {
     const ctx = await new ExcelAdapter().getContext('range')
     expect(ctx.text).toContain('Region,Rep,Units')
   })
+
+  // Sampling is triggered by cell count on a wide sheet, where the old head
+  // (61 rows) already reached the bottom and the tail re-sent the same rows.
+  it('never repeats rows when a wide sheet falls back to sampling', async () => {
+    const columns = 1_000
+    const values = [
+      Array.from({ length: columns }, (_, c) => `C${c + 1}`),
+      ...Array.from({ length: 44 }, (_, r) =>
+        Array.from({ length: columns }, (_, c) => (c === 0 ? `row-${r}` : r + 1)),
+      ),
+    ]
+    installExcelMock({ name: 'Wide', values, formulas: values })
+    const ctx = await new ExcelAdapter().getContext('sheet')
+    expect(ctx.text.match(/row-40/g)).toHaveLength(1)
+    // With every row shown there is no gap, so no sentinel either.
+    expect(ctx.text).not.toContain('…')
+  })
+
+  // The '…' separator row is not data. Feeding it to the schema turned every
+  // numeric column into type "string" as soon as sampling was active.
+  it('keeps the sampling sentinel out of the schema', async () => {
+    const values = [
+      ['Name', 'Units'],
+      ...Array.from({ length: 300 }, (_, r) => [`row-${r}`, r + 1]),
+    ]
+    installExcelMock({ name: 'Long', values, formulas: values })
+    const ctx = await new ExcelAdapter().getContext('sheet')
+    expect(ctx.text).toContain('…')
+    const units = (ctx.schema ?? []).find((c) => c.name === 'Units')
+    expect(units?.type).toBe('number')
+  })
+
+  // A used range that does not start at A1 used to report formula addresses as
+  // if it did, so the model was told about cells it had not been shown.
+  it('reports formula addresses relative to the sheet, not the range', async () => {
+    installExcelMock({
+      name: 'Offset',
+      values: [
+        ['Region', 'Revenue'],
+        ['North', 1200],
+      ],
+      formulas: [
+        ['Region', 'Revenue'],
+        ['North', '=B2'],
+      ],
+      usedRangeRowIndex: 4,
+      usedRangeColumnIndex: 2,
+    })
+    const ctx = await new ExcelAdapter().getContext('sheet')
+    expect(ctx.text).toContain('D6: =B2')
+  })
 })
 
 describe('ExcelAdapter.applyEdits', () => {
@@ -140,6 +191,31 @@ describe('ExcelAdapter.applyEdits', () => {
     const result = await new ExcelAdapter().applyEdits([{ kind: 'replaceSelection', text: 'nope' }])
     expect(result.ok).toBe(false)
     expect(result.summary).toContain('not supported in Excel')
+  })
+
+  // Excel.run flushes queued commands when the callback resolves, so the old
+  // apply-as-you-validate loop committed earlier edits of a rejected batch.
+  it('applies nothing when a later edit in the batch is invalid', async () => {
+    const state = installExcelMock(sheet())
+    const result = await new ExcelAdapter().applyEdits([
+      { kind: 'setCellValues', sheet: 'Sales', cells: [{ cell: 'F2', value: 'flagged' }] },
+      { kind: 'setCellValues', sheet: 'Sales', cells: [{ cell: 'not a cell', value: 1 }] },
+    ])
+    expect(result.ok).toBe(false)
+    expect(state.writes).toHaveLength(0)
+  })
+
+  // The formula-clobber check used to sync mid-batch, which committed every
+  // edit queued before the check even when the formula was then refused.
+  it('does not commit earlier edits when a formula clobber is refused', async () => {
+    const state = installExcelMock(sheet())
+    const result = await new ExcelAdapter().applyEdits([
+      { kind: 'setCellValues', sheet: 'Sales', cells: [{ cell: 'F2', value: 'flagged' }] },
+      { kind: 'setCellFormulas', sheet: 'Sales', cells: [{ cell: 'E2', formula: '=999' }] },
+    ])
+    expect(result.ok).toBe(false)
+    expect(result.summary).toContain('E2')
+    expect(state.writes).toHaveLength(0)
   })
 })
 

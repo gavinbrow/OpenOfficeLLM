@@ -36,7 +36,13 @@ function textItem(id: string, label = 'notes.txt'): ContextItem {
     label,
     scope: 'none',
     tokenEstimate: 5,
-    context: { host: 'none', scope: 'none', text: 'extracted', fileName: label, isAttachment: true },
+    context: {
+      host: 'none',
+      scope: 'none',
+      text: 'extracted',
+      fileName: label,
+      isAttachment: true,
+    },
     kind: 'text-attachment',
     attachmentId: id,
     mimeType: 'text/plain',
@@ -156,6 +162,43 @@ describe('contextStore attachments', () => {
     await expect(useContextStore.getState().removeAttachment('d1')).resolves.toBeUndefined()
     // The document item is still present — removeAttachment is not its path.
     expect(useContextStore.getState().items).toHaveLength(1)
+    expect(deleteAttachment).not.toHaveBeenCalled()
+  })
+
+  it('clear drops every chip and deletes the orphaned attachment blobs', () => {
+    useContextStore.getState().add(docItem('d1'))
+    useContextStore.getState().addAttachment(textItem('a1'))
+    useContextStore.getState().addAttachment(imageItem('a2'))
+
+    // "Drop context" in the error banner goes through clear(); deleting only
+    // the chips left the host-side blobs behind forever.
+    useContextStore.getState().clear()
+
+    expect(useContextStore.getState().items).toHaveLength(0)
+    expect(deleteAttachment).toHaveBeenCalledTimes(2)
+    expect(
+      vi
+        .mocked(deleteAttachment)
+        .mock.calls.map((c) => c[0])
+        .sort(),
+    ).toEqual(['a1', 'a2'])
+  })
+
+  it('clear revokes attachment thumbnails', () => {
+    const revoke = vi.fn()
+    const orig = URL.revokeObjectURL
+    ;(URL as { revokeObjectURL: unknown }).revokeObjectURL = revoke
+    try {
+      useContextStore.getState().addAttachment(imageItem('a1', 'photo.png', 'blob:uuid-2'))
+      useContextStore.getState().clear()
+      expect(revoke).toHaveBeenCalledWith('blob:uuid-2')
+    } finally {
+      ;(URL as { revokeObjectURL: unknown }).revokeObjectURL = orig
+    }
+  })
+
+  it('clear on an empty store does not call the host', () => {
+    useContextStore.getState().clear()
     expect(deleteAttachment).not.toHaveBeenCalled()
   })
 })

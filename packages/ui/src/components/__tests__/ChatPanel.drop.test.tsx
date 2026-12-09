@@ -11,7 +11,7 @@
 // view.
 
 import { describe, it, expect, beforeEach, vi } from 'vitest'
-import { render, screen, fireEvent } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { ChatPanel } from '../ChatPanel'
 import { useChatStore } from '../../store/chatStore'
 import { useSettingsStore } from '../../store/settingsStore'
@@ -57,8 +57,14 @@ function fakeDataTransfer(types: string[] = [], files: File[] = []): unknown {
 describe('ChatPanel drop zone', () => {
   beforeEach(() => {
     resetChatStore()
-    useSettingsStore.setState({ settings: useSettingsStore.getState().settings, loading: false, saving: false, error: null })
+    useSettingsStore.setState({
+      settings: useSettingsStore.getState().settings,
+      loading: false,
+      saving: false,
+      error: null,
+    })
     vi.clearAllMocks()
+    vi.mocked(handleFileUpload).mockReset()
   })
 
   it('shows the drop overlay when a file drag enters', () => {
@@ -90,7 +96,7 @@ describe('ChatPanel drop zone', () => {
     expect(screen.queryByLabelText('Drop files to attach')).not.toBeInTheDocument()
   })
 
-  it('uploads each dropped file via handleFileUpload', () => {
+  it('uploads each dropped file via handleFileUpload', async () => {
     render(<ChatPanel />)
     const container = document.querySelector('.relative') as HTMLElement
     const fileA = new File(['a'], 'a.txt', { type: 'text/plain' })
@@ -98,13 +104,41 @@ describe('ChatPanel drop zone', () => {
 
     fireEvent.drop(container, { dataTransfer: fakeDataTransfer(['Files'], [fileA, fileB]) })
 
-    expect(handleFileUpload).toHaveBeenCalledTimes(2)
-    expect((handleFileUpload as unknown as { mock: { calls: File[][] } }).mock.calls.map((c) => c[0])).toEqual([
-      fileA,
-      fileB,
-    ])
+    // Uploads are serialized, so the second file starts only after the first
+    // resolves; wait for the batch to finish rather than the same tick.
+    await waitFor(() => expect(handleFileUpload).toHaveBeenCalledTimes(2))
+    expect(
+      (handleFileUpload as unknown as { mock: { calls: File[][] } }).mock.calls.map((c) => c[0]),
+    ).toEqual([fileA, fileB])
     // Drop clears the overlay.
     expect(screen.queryByLabelText('Drop files to attach')).not.toBeInTheDocument()
+  })
+
+  it('serializes a batch of dropped uploads', async () => {
+    const resolvers: Array<() => void> = []
+    vi.mocked(handleFileUpload).mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+
+    render(<ChatPanel />)
+    const container = document.querySelector('.relative') as HTMLElement
+    const fileA = new File(['a'], 'a.txt', { type: 'text/plain' })
+    const fileB = new File(['b'], 'b.txt', { type: 'text/plain' })
+
+    fireEvent.drop(container, { dataTransfer: fakeDataTransfer(['Files'], [fileA, fileB]) })
+
+    // The first upload is in flight; the second must not start concurrently.
+    expect(handleFileUpload).toHaveBeenCalledTimes(1)
+    await Promise.resolve()
+    expect(handleFileUpload).toHaveBeenCalledTimes(1)
+
+    resolvers[0]()
+    await waitFor(() => expect(handleFileUpload).toHaveBeenCalledTimes(2))
+    expect(resolvers).toHaveLength(2)
+    resolvers[1]()
   })
 
   it('does not upload when the drop carries no files', () => {

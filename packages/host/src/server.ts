@@ -6,7 +6,13 @@ import { streamSSE } from 'hono/streaming'
 import type { Context } from 'hono'
 import { serve } from '@hono/node-server'
 import { DEFAULT_PORT, HOST_INTERFACE, HOST_VERSION, ensureDirs, ATTACHMENTS_DIR } from './paths.js'
-import { checkForUpdate, getCachedUpdate, skipVersion, applyUpdate, CHECK_INTERVAL_MS } from './update.js'
+import {
+  checkForUpdate,
+  getCachedUpdate,
+  skipVersion,
+  applyUpdate,
+  CHECK_INTERVAL_MS,
+} from './update.js'
 import { z } from 'zod'
 import {
   loadConfig,
@@ -58,6 +64,7 @@ import {
   deleteAttachment,
   cleanup as cleanupAttachments,
   extractText,
+  type AttachmentMeta,
 } from './attachments/index.js'
 import {
   type ChatRequest,
@@ -78,6 +85,48 @@ export interface StartServerResult {
 }
 
 const startTime = Date.now()
+
+/** Build the download response for a stored attachment.
+ *
+ *  A Buffer returned by `fs.readFileSync` is normally a *view* into Node's
+ *  shared 8 KB allocation pool, so handing `buf.buffer` to `Response` would
+ *  send the whole pool: the file's bytes followed by whatever else recently
+ *  lived in the same allocation (potentially fragments of another file). Pass
+ *  the exact byte range instead — the same thing `static.ts` does by passing
+ *  the Buffer itself.
+ */
+export function attachmentResponse(
+  bytes: Buffer,
+  meta: Pick<AttachmentMeta, 'mimeType' | 'fileName'>,
+): Response {
+  return new Response(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength), {
+    status: 200,
+    headers: {
+      'content-type': meta.mimeType || 'application/octet-stream',
+      'cache-control': 'no-store',
+      // Force a download rather than inline rendering: an attachment named
+      // report.html, drawing.svg, or payload.js could otherwise be executed
+      // or rendered by the browser as same-origin content. The disposition
+      // attachment header makes the browser treat the bytes as a file to
+      // save, and nosniff stops content-type guessing from overriding the
+      // declared type. Together they close the inline-execution surface.
+      'content-disposition': `attachment; filename="${encodeURIComponent(meta.fileName)}"`,
+      'x-content-type-options': 'nosniff',
+    },
+  })
+}
+
+/** Attach extracted text to a stored attachment, returning false instead of
+ *  throwing when the attachment is gone. `getMeta` is a plain Map lookup, but
+ *  a concurrent cleanup (or a failed save) can legitimately leave it empty
+ *  between `saveAttachment` and here; a non-null assertion would turn that
+ *  into an unhandled 500 part-way through an upload batch. */
+export function attachExtractedText(id: string, text: string): boolean {
+  const meta = getMeta(id)
+  if (!meta) return false
+  meta.text = text
+  return true
+}
 
 /** Body accepted by PUT /api/skills/:id. The id is taken from the path so a
  *  body cannot name a different file than the URL it was sent to. */
@@ -849,10 +898,7 @@ export async function startServer(
     const MAX_TOTAL_BYTES = 200 * 1024 * 1024
     const contentLength = parseInt(c.req.header('content-length') ?? '0', 10)
     if (contentLength > MAX_TOTAL_BYTES) {
-      return c.json(
-        { code: 'request_too_large', message: 'total upload exceeds 200 MB' },
-        413,
-      )
+      return c.json({ code: 'request_too_large', message: 'total upload exceeds 200 MB' }, 413)
     }
 
     // parseBody({ all: true }) so duplicate 'files' fields are returned as an
@@ -905,7 +951,13 @@ export async function startServer(
           tokenEstimate = Math.ceil(result.text.length / 3.5)
           // Store the extracted text on the meta so prompt assembly can
           // read it without re-extracting.
-          getMeta(meta.id)!.text = result.text
+          if (!attachExtractedText(meta.id, result.text)) {
+            deleteAttachment(meta.id)
+            return c.json(
+              { code: 'attachment_store_failed', message: `could not store ${file.name}` },
+              500,
+            )
+          }
         }
       } catch (e) {
         // Unsupported type or extraction failure: skip this file and keep
@@ -933,21 +985,7 @@ export async function startServer(
     if (!meta) return c.json({ code: 'not_found', message: 'attachment not found' }, 404)
     const bytes = getBytes(id)
     if (!bytes) return c.json({ code: 'not_found', message: 'attachment file missing' }, 404)
-    return new Response(bytes.buffer, {
-      status: 200,
-      headers: {
-        'content-type': meta.mimeType || 'application/octet-stream',
-        'cache-control': 'no-store',
-        // Force a download rather than inline rendering: an attachment named
-        // report.html, drawing.svg, or payload.js could otherwise be executed
-        // or rendered by the browser as same-origin content. The disposition
-        // attachment header makes the browser treat the bytes as a file to
-        // save, and nosniff stops content-type guessing from overriding the
-        // declared type. Together they close the inline-execution surface.
-        'content-disposition': `attachment; filename="${encodeURIComponent(meta.fileName)}"`,
-        'x-content-type-options': 'nosniff',
-      },
-    })
+    return attachmentResponse(bytes.buffer, meta)
   })
 
   app.delete('/api/attachments/:id', (c) => {

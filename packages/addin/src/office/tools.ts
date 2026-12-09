@@ -516,6 +516,14 @@ function asIndexList(v: unknown): number[] | null {
 }
 
 /**
+ * A `from`/`to` range is expanded into a list before the host ever sees it, so
+ * a hallucinated `to: 100000000` allocates a hundred-million-element array and
+ * freezes the pane. Real requests span a handful of paragraphs; this ceiling is
+ * far above any legitimate batch while keeping the allocation bounded.
+ */
+const MAX_PARAGRAPH_RANGE = 1_000
+
+/**
  * Work out what the model wants to act on.
  *
  * Order matters: an explicit phrase beats paragraph numbers, numbers beat the
@@ -549,9 +557,17 @@ function parseTarget(args: Record<string, unknown>): TextTarget | { error: strin
     }
     const lo = Math.min(from, to)
     const hi = Math.max(from, to)
+    const count = hi - lo + 1
+    // Bound before allocating: `Array.from({ length: count })` with a
+    // hallucinated upper bound is what freezes the pane.
+    if (count > MAX_PARAGRAPH_RANGE) {
+      return {
+        error: `Paragraph range ${lo}–${hi} covers ${count} paragraphs; at most ${MAX_PARAGRAPH_RANGE} can be targeted at once. Use a smaller range.`,
+      }
+    }
     return {
       kind: 'paragraphs',
-      paragraphs: Array.from({ length: hi - lo + 1 }, (_, i) => lo + i),
+      paragraphs: Array.from({ length: count }, (_, i) => lo + i),
     }
   }
 
