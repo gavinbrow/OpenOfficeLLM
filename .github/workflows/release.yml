@@ -95,24 +95,20 @@ jobs:
         with:
           generate_release_notes: true
           body: |
-            ## Upgrading from 0.1.x — read this first
+            ## Upgrading
 
-            The in-app updater in 0.1.x is the broken one this release fixes
-            (launchd respawn race on macOS, locked-file swap on Windows), so
-            it cannot be trusted to deliver 0.2.0. For this one hop, install
-            manually:
+            - **From 0.2.0:** the in-app updater delivers this release normally.
+            - **From 0.1.x:** your installed updater predates the 0.2.0 updater fixes, so install manually once — Windows: run the Setup installer below; macOS: run `scripts/install-macos.sh` from a checkout or replace the app with the DMG. In-app updates work normally afterwards.
 
-            - **macOS:** run `scripts/install-macos.sh` from a checkout, or
-              download the DMG below and replace the app. The script stops the
-              LaunchAgent before swapping, so the new version actually runs.
-            - **Windows:** run the Setup installer below.
+            ## Highlights
 
-            After 0.2.0 is installed, in-app updates work normally.
+            - **Math in chat:** LaTeX and chemistry now render with KaTeX + mhchem — `$…$`, `$$…$$`, `\(…\)`, `\[…\]` and `\ce{…}`, safely while streaming.
+            - **See your slides:** new `read_image` tool renders a PowerPoint slide or a single shape (picture, chart, diagram) to an image the model can look at; `read_slide` now lists visual shapes. Vision-capable models get the pixels, others get OCR text.
+            - **Images from MCP tools:** image results (and image URLs) returned by MCP tools are stored as attachments and shown to the model; `add_image` accepts an attachment id, so generated charts and molecules can be placed on a slide without copying base64 through the model.
+            - **New example MCP server:** `mcp-servers/molecule-draw` (Python + RDKit) draws molecules from SMILES and returns a PNG plus formula and weight.
+            - **Fixes:** Windows MCP servers whose paths contain spaces now spawn correctly; downloaded images are typed by their actual bytes instead of the server's content-type header.
 
-            **Highlights:** full PowerPoint support (read/propose/direct/agentic,
-            slides, shapes, tables, formatting, reordering, slide size), a real
-            "Revert run" safety net for Word/Excel/PowerPoint, and 31 bug fixes
-            across the update pipeline, security, edit safety, and chat loop.
+            Note: the AntV chart MCP tools render via AntV's hosted service — chart data leaves your machine when you use them.
           # Published, not draft: releases/latest ignores drafts, which is what
           # both the in-app updater and scripts/install-macos.sh read.
           draft: false
