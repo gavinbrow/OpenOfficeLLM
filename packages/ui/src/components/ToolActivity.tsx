@@ -20,6 +20,9 @@ export interface ToolStep {
   arguments: string
   /** Tool output, absent while the call is still running. */
   result?: string
+  /** How many images the tool attached to its result. Absent when it
+   *  attached none. */
+  imageCount?: number
 }
 
 export interface ToolActivityGroup {
@@ -59,9 +62,11 @@ export function buildTranscript(
         open = { id: `act_${key}`, steps: [] }
         rows.push({ kind: 'activity', key: open.id, group: open })
       }
+      const imageCount = imageCountOf(msg)
       const step = open.steps.find((s) => s.id === msg.toolCallId && s.result === undefined)
       if (step) {
         step.result = textOf(msg.content)
+        if (imageCount !== undefined) step.imageCount = imageCount
       } else {
         // A result with no matching call still has to be shown — dropping it
         // would hide a tool the model ran.
@@ -70,6 +75,7 @@ export function buildTranscript(
           name: msg.toolName ?? 'tool',
           arguments: '',
           result: textOf(msg.content),
+          ...(imageCount !== undefined ? { imageCount } : {}),
         })
       }
       continue
@@ -108,6 +114,13 @@ function hasVisibleBody(
   // something is happening. Once tool calls arrive the activity row says so,
   // and a bubble containing only "…" is noise.
   return msg.id === opts.streamingId && !(msg.toolCalls && msg.toolCalls.length > 0)
+}
+
+/** How many images a tool result carries, or undefined when it carries none —
+ *  a step without images then has no `imageCount` field at all. */
+function imageCountOf(msg: ChatMessage): number | undefined {
+  const count = (msg.attachments ?? []).filter((a) => a.kind === 'image').length
+  return count > 0 ? count : undefined
 }
 
 const MAX_RESULT_CHARS = 8000
@@ -166,7 +179,11 @@ function ToolStepRow({ step }: { step: ToolStep }) {
       >
         <span className="shrink-0 pt-0.5 font-mono text-[0.7rem] text-accent-fg">{step.name}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[0.7rem] text-faint">{args}</span>
-        {!hasResult && <span className="shrink-0 text-[0.65rem] text-faint">running…</span>}
+        {!hasResult ? (
+          <span className="shrink-0 text-[0.65rem] text-faint">running…</span>
+        ) : step.imageCount ? (
+          <span className="shrink-0 text-[0.65rem] text-faint">{imageLabel(step.imageCount)}</span>
+        ) : null}
       </button>
       {open && (
         <div className="px-2 pb-1.5">
@@ -198,6 +215,10 @@ function truncate(text: string): string {
 
 function summarizeCount(n: number): string {
   return n === 1 ? '1 step' : `${n} steps`
+}
+
+function imageLabel(n: number): string {
+  return n === 1 ? '1 image attached' : `${n} images attached`
 }
 
 /** Distinct tool names in call order — repeats say nothing extra in a label

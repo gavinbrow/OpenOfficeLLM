@@ -1,7 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { PowerPointAdapter } from '../powerpoint'
 import { toolCatalog, isWriteTool } from '../tools'
-import { installPowerPointMock, uninstallOfficeMocks } from './mockOffice'
+import { installPowerPointMock, uninstallOfficeMocks, TINY_PNG_BASE64 } from './mockOffice'
 
 afterEach(() => uninstallOfficeMocks())
 
@@ -62,6 +62,39 @@ describe('PowerPointAdapter.getContext', () => {
     expect(ctx.text).toContain('table 2×2')
     expect(ctx.text).toContain('| Region | Revenue |')
     expect(ctx.text).toContain('| North | 1200 |')
+  })
+
+  // A picture carries no text, so it used to vanish from the read. The model
+  // still needs to know it is there, and its number, to render it.
+  it('lists pictures and charts by number and leaves text shapes as they were', async () => {
+    installPowerPointMock({
+      slides: [
+        {
+          title: 'Data',
+          shapes: [
+            { type: 'Image', name: 'Logo' },
+            { type: 'Chart', name: '' },
+            { text: 'Revenue rose 11%' },
+            { type: 'Line', name: 'Connector' },
+          ],
+        },
+      ],
+    })
+    const ctx = await new PowerPointAdapter().getContext('slide')
+    expect(ctx.text).toContain('[shape 1] Logo (picture)')
+    expect(ctx.text).toContain('[shape 2] chart (chart)')
+    expect(ctx.text).toContain('[shape 3] Content:\n    Revenue rose 11%')
+    // A line has nothing to look at, so it is still left out.
+    expect(ctx.text).not.toContain('Connector')
+  })
+
+  it('lists a picture on a build without the 1.10 text-frame probe', async () => {
+    installPowerPointMock({
+      slides: [{ title: 'Data', shapes: [{ type: 'Image', name: 'Logo' }] }],
+      requirementVersion: '1.4',
+    })
+    const ctx = await new PowerPointAdapter().getContext('slide')
+    expect(ctx.text).toContain('[shape 1] Logo (picture)')
   })
 
   it('numbers the slides of the whole deck and builds the outline from titles', async () => {
@@ -605,9 +638,11 @@ describe('PowerPointAdapter capability gating', () => {
     expect(old).not.toContain('move_slide')
     expect(old).not.toContain('set_slide_size')
     expect(old).not.toContain('set_table_cell_text')
+    expect(old).not.toContain('read_image')
     expect(isWriteTool('set_shape_text')).toBe(true)
     expect(isWriteTool('move_slide')).toBe(true)
     expect(isWriteTool('read_slide')).toBe(false)
+    expect(isWriteTool('read_image')).toBe(false)
 
     installPowerPointMock({ slides: deck(), requirementVersion: '1.10' })
     const modern = toolCatalog('powerpoint', true).map((t) => t.name)
@@ -615,6 +650,7 @@ describe('PowerPointAdapter capability gating', () => {
       'read_selection',
       'read_slide',
       'read_presentation',
+      'read_image',
       'search_document',
       'read_formatting',
       'set_shape_text',
@@ -707,6 +743,68 @@ describe('PowerPointAdapter.readFormatting', () => {
       paragraphs: [0],
     })
     expect(report).toContain('no text')
+  })
+})
+
+describe('PowerPointAdapter.renderImage', () => {
+  it('renders the slide the user is on when no slide is named', async () => {
+    const state = installPowerPointMock({ slides: deck(), selectionSlide: 1 })
+    const image = await new PowerPointAdapter().renderImage({})
+    expect(image.mimeType).toBe('image/png')
+    expect(image.data).toBe(TINY_PNG_BASE64)
+    expect(state.imageRenders).toEqual([{ slide: 1, width: 1280 }])
+  })
+
+  it('renders a named slide at 1280 pixels wide', async () => {
+    const state = installPowerPointMock({ slides: deck(), selectionSlide: 1 })
+    await new PowerPointAdapter().renderImage({ slide: 0 })
+    expect(state.imageRenders).toEqual([{ slide: 0, width: 1280 }])
+  })
+
+  it('renders one shape of a slide', async () => {
+    const state = installPowerPointMock({ slides: deck() })
+    await new PowerPointAdapter().renderImage({ slide: 1, shape: 1 })
+    expect(state.imageRenders).toEqual([{ slide: 1, shape: 1, width: 1280 }])
+  })
+
+  // Slide.getImageAsBase64 is 1.8 and the shape equivalent is 1.10, so a build
+  // in between can render the slide but not a shape on it.
+  it('refuses a render the build has no API for', async () => {
+    const state = installPowerPointMock({ slides: deck(), requirementVersion: '1.7' })
+    await expect(new PowerPointAdapter().renderImage({})).rejects.toThrow('PowerPointApi 1.8')
+    expect(state.imageRenders).toHaveLength(0)
+
+    for (const version of ['1.8', '1.9']) {
+      const between = installPowerPointMock({ slides: deck(), requirementVersion: version })
+      await expect(new PowerPointAdapter().renderImage({ slide: 0, shape: 1 })).rejects.toThrow(
+        'PowerPointApi 1.10',
+      )
+      expect(between.imageRenders).toHaveLength(0)
+      await new PowerPointAdapter().renderImage({ slide: 0 })
+      expect(between.imageRenders).toEqual([{ slide: 0, width: 1280 }])
+    }
+  })
+
+  it('refuses a slide or shape that does not exist', async () => {
+    installPowerPointMock({ slides: deck() })
+    const adapter = new PowerPointAdapter()
+    await expect(adapter.renderImage({ slide: 9 })).rejects.toThrow('Slide 9 does not exist')
+    await expect(adapter.renderImage({ slide: -1 })).rejects.toThrow(
+      'Rendering needs a slide number',
+    )
+    await expect(adapter.renderImage({ slide: 0, shape: 9 })).rejects.toThrow(
+      'Shape 9 does not exist',
+    )
+    await expect(adapter.renderImage({ slide: 0, shape: -1 })).rejects.toThrow(
+      'Rendering needs a shape number',
+    )
+  })
+
+  it('refuses to render an empty deck', async () => {
+    installPowerPointMock({ slides: [] })
+    await expect(new PowerPointAdapter().renderImage({})).rejects.toThrow(
+      'The presentation has no slides.',
+    )
   })
 })
 

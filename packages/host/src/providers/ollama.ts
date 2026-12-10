@@ -19,6 +19,9 @@ import { logger } from '../logging.js'
 
 const DEFAULT_BASE = 'http://127.0.0.1:11434'
 const CAPS: ProviderCapabilities = { tools: true, vision: true, streaming: true }
+/** How long `/api/show` may take to answer a vision lookup before the turn
+ *  gives up on it. */
+const SHOW_TIMEOUT_MS = 5_000
 
 export interface OllamaConfig {
   baseUrl?: string
@@ -32,6 +35,9 @@ export class OllamaAdapter implements ProviderAdapter {
   readonly kind = 'local' as const
   readonly capabilities: ProviderCapabilities = CAPS
   private baseUrl: string
+  /** `/api/show` answers per local model name. A model's capabilities do not
+   *  change while the host is running, so each model is asked once. */
+  private visionByModel = new Map<string, boolean>()
 
   constructor(cfg: OllamaConfig = {}) {
     this.id = cfg.id ?? 'ollama'
@@ -89,11 +95,9 @@ export class OllamaAdapter implements ProviderAdapter {
       const caps: ProviderCapabilities = {
         tools: Array.isArray(m.capabilities) && m.capabilities.includes('tools'),
         // NOTE: Ollama's /api/tags response does not advertise which models
-        // support vision. Until Ollama exposes this, every local model reports
-        // vision:false, which means image attachments to any Ollama model go
-        // through OCR rather than native vision. llava and other vision
-        // models would handle images directly if this flag were accurate —
-        // see TODO for the detection work.
+        // support vision, so this stays false here. Per-model vision is
+        // resolved at chat time by supportsVision, since /api/show does
+        // report it.
         vision: false,
         streaming: true,
       }
@@ -109,6 +113,45 @@ export class OllamaAdapter implements ProviderAdapter {
         contextWindow: m.details?.context_length,
       } satisfies ModelInfo
     })
+  }
+
+  /** Whether one model can take images, from the `capabilities` array of its
+   *  `/api/show` entry. Answers are cached; a failed lookup is not, so a model
+   *  is not stuck on OCR because Ollama happened to be down the first time it
+   *  was asked. The lookup gives up after a few seconds, so an Ollama that
+   *  accepts the connection and never answers does not hold up the turn. */
+  async supportsVision(model: string): Promise<boolean> {
+    const modelLocal = stripProviderPrefix(model, this.id)
+    const cached = this.visionByModel.get(modelLocal)
+    if (cached !== undefined) return cached
+
+    let vision: boolean
+    try {
+      const res = await fetch(`${this.baseUrl}/api/show`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: modelLocal }),
+        signal: AbortSignal.timeout(SHOW_TIMEOUT_MS),
+      })
+      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const json = (await res.json().catch(() => null)) as { capabilities?: unknown } | null
+      if (!json || !Array.isArray(json.capabilities)) {
+        throw new Error('malformed /api/show response')
+      }
+      vision = json.capabilities.includes('vision')
+    } catch (e) {
+      // The OCR path is the safe fallback: the model still gets the image's
+      // text rather than a request it cannot accept.
+      logger.warn({
+        msg: 'ollama model vision support unknown, assuming none',
+        model: modelLocal,
+        error: String((e as Error).message ?? e),
+      })
+      return false
+    }
+
+    this.visionByModel.set(modelLocal, vision)
+    return vision
   }
 
   async *stream(req: ChatRequest, signal: AbortSignal): AsyncIterable<StreamEvent> {
@@ -236,10 +279,10 @@ function toOllamaMessage(m: ChatMessage): Record<string, unknown> {
   } else {
     // Ollama carries image bytes out-of-band in an `images` array; the text
     // blocks are concatenated into a single `content` string. If the
-    // adapter is not vision-capable (the model reported no `vision`
-    // capability in /api/tags), the image blocks are dropped defensively
+    // adapter is not vision-capable, the image blocks are dropped defensively
     // and a warning is logged — the host's prompt builder should have
-    // OCR'd them already.
+    // OCR'd them already. Which models can see is decided per model at
+    // chat time, by supportsVision.
     const textParts: string[] = []
     const imageParts: string[] = []
     for (const b of m.content) {

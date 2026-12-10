@@ -1,7 +1,32 @@
-import { describe, it, expect, vi } from 'vitest'
+import { describe, it, expect, vi, afterEach } from 'vitest'
 import type { Edit } from '@openofficellm/shared'
 import { executeDocumentTool, toolCatalog, isWriteTool } from '../tools'
 import type { ApplyResult, HostAdapter } from '@openofficellm/ui'
+import { uploadAttachment, getAttachmentBytes } from '@openofficellm/ui'
+import { installPowerPointMock, uninstallOfficeMocks, TINY_PNG_BASE64 } from './mockOffice'
+
+// read_image uploads its render and add_image fetches an attachment back,
+// both through the UI package. Only those two calls are replaced; the rest of
+// the module stays as the tools under test see it.
+vi.mock('@openofficellm/ui', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@openofficellm/ui')>()
+  return {
+    ...actual,
+    uploadAttachment: vi.fn(async (file: File) => ({
+      id: `att-${file.name}`,
+      fileName: file.name,
+      kind: 'image' as const,
+      mimeType: file.type,
+      tokenEstimate: 0,
+    })),
+    getAttachmentBytes: vi.fn(async (_id: string) => ({
+      buffer: Uint8Array.from(atob(TINY_PNG_BASE64), (c) => c.charCodeAt(0)).buffer,
+      mimeType: 'image/png',
+    })),
+  }
+})
+
+afterEach(() => uninstallOfficeMocks())
 
 /** A recording stand-in for a host adapter. */
 function fakeAdapter(overrides: Partial<HostAdapter> = {}) {
@@ -607,6 +632,7 @@ describe('PowerPoint tool pack', () => {
       'read_selection',
       'read_slide',
       'read_presentation',
+      'read_image',
       'search_document',
       'read_formatting',
       'set_shape_text',
@@ -637,7 +663,24 @@ describe('PowerPoint tool pack', () => {
     const names = toolCatalog('powerpoint', false).map((t) => t.name)
     expect(names).toContain('read_slide')
     expect(names).toContain('read_formatting')
+    // Rendering a slide reads it, so the write ban does not reach it.
+    expect(names).toContain('read_image')
     expect(names.some(isWriteTool)).toBe(false)
+  })
+
+  // Slide.getImageAsBase64 is PowerPointApi 1.8. Below that the tool is
+  // withheld like a write the build cannot perform, not offered and failing.
+  it('offers read_image only on a build that can render', () => {
+    installPowerPointMock({ requirementVersion: '1.7' })
+    expect(toolCatalog('powerpoint', true).map((t) => t.name)).not.toContain('read_image')
+
+    for (const version of ['1.8', '1.10']) {
+      installPowerPointMock({ requirementVersion: version })
+      expect(toolCatalog('powerpoint', true).map((t) => t.name)).toContain('read_image')
+    }
+
+    expect(toolCatalog('word', true).map((t) => t.name)).not.toContain('read_image')
+    expect(toolCatalog('excel', true).map((t) => t.name)).not.toContain('read_image')
   })
 
   it('read_slide reads the current slide with the deck outline', async () => {
@@ -938,5 +981,244 @@ describe('PowerPoint tool pack', () => {
       expect(isWriteTool(tool)).toBe(true)
     }
     expect(isWriteTool('read_presentation')).toBe(false)
+    expect(isWriteTool('read_image')).toBe(false)
+  })
+})
+
+describe('add_image', () => {
+  const RESTARTED =
+    'The attached image is no longer available (the host may have restarted). Capture or generate it again.'
+
+  it('takes a slide and then base64 data or an attachment id', () => {
+    const tool = toolCatalog('powerpoint', true).find((t) => t.name === 'add_image')!
+    expect(tool.parameters.required).toEqual(['slide'])
+    expect(tool.parameters.properties).toMatchObject({
+      data: { type: 'string' },
+      attachmentId: {
+        type: 'string',
+        description: expect.stringContaining("appears in that result's attached-image note"),
+      },
+    })
+    expect(tool.description).toContain('attachment id')
+  })
+
+  it('stages an attached image as base64 picture data', async () => {
+    const { out, edit } = await stagePpt('add_image', {
+      slide: 2,
+      attachmentId: ' att-chart-1 ',
+      altText: 'Sales chart',
+      left: 1,
+      top: 1.5,
+      width: 6,
+    })
+
+    expect(out.isError).toBe(false)
+    expect(getAttachmentBytes).toHaveBeenCalledWith('att-chart-1')
+    expect(edit).toEqual({
+      kind: 'addImage',
+      slide: 2,
+      data: TINY_PNG_BASE64,
+      mimeType: 'image/png',
+      geometry: { left: 1, top: 1.5, width: 6 },
+      altText: 'Sales chart',
+    })
+  })
+
+  it('prefers the attached image when data is given as well', async () => {
+    const { edit } = await stagePpt('add_image', {
+      slide: 0,
+      attachmentId: 'att-1',
+      data: 'AAAA',
+      mimeType: 'image/gif',
+    })
+
+    expect(edit).toMatchObject({ data: TINY_PNG_BASE64, mimeType: 'image/png' })
+  })
+
+  it('reports an attachment that is gone and stages nothing', async () => {
+    vi.mocked(getAttachmentBytes).mockRejectedValueOnce({
+      code: 'not_found',
+      message: 'attachment not found',
+    })
+
+    const { out, edit } = await stagePpt('add_image', { slide: 0, attachmentId: 'att-gone' })
+
+    expect(out).toEqual({ content: RESTARTED, isError: true })
+    expect(edit).toBeUndefined()
+  })
+
+  it('still takes base64 data directly', async () => {
+    const { out, edit } = await stagePpt('add_image', {
+      slide: 1,
+      data: ` ${TINY_PNG_BASE64} `,
+    })
+
+    expect(out.isError).toBe(false)
+    expect(edit).toMatchObject({ kind: 'addImage', slide: 1, data: TINY_PNG_BASE64 })
+    expect(getAttachmentBytes).not.toHaveBeenCalled()
+  })
+
+  it('needs data or an attachment id', async () => {
+    for (const args of [{ slide: 0 }, { slide: 0, data: ' ' }, { slide: 0, attachmentId: '' }]) {
+      const { out } = await stagePpt('add_image', args)
+      expect(out.isError).toBe(true)
+      expect(out.content).toContain('add_image requires')
+    }
+    expect(getAttachmentBytes).not.toHaveBeenCalled()
+  })
+
+  it('encodes a picture too large for a single step without losing bytes', async () => {
+    // Well past the 32 KB step the encoder works in, so several are needed.
+    const bytes = new Uint8Array(100_000)
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + (i >> 8)) & 255
+    vi.mocked(getAttachmentBytes).mockResolvedValueOnce({
+      buffer: bytes.buffer,
+      mimeType: 'image/webp',
+    })
+
+    const { out, edit } = await stagePpt('add_image', { slide: 0, attachmentId: 'att-large' })
+
+    expect(out.isError).toBe(false)
+    expect(edit).toMatchObject({ kind: 'addImage', mimeType: 'image/webp' })
+    expect(Uint8Array.from(atob((edit as { data: string }).data), (c) => c.charCodeAt(0))).toEqual(
+      bytes,
+    )
+  })
+})
+
+describe('read_image', () => {
+  /** A PowerPoint adapter whose render of a slide or shape is a real 1×1 PNG. */
+  function renderAdapter() {
+    return fakeAdapter({
+      host: 'powerpoint',
+      renderImage: vi.fn(async () => ({ data: TINY_PNG_BASE64, mimeType: 'image/png' })),
+    })
+  }
+
+  it('uploads the render and returns it as an image attachment', async () => {
+    const { adapter } = renderAdapter()
+    const c = ctx('propose', adapter)
+    const upload = vi.mocked(uploadAttachment)
+
+    const out = await executeDocumentTool('read_image', '{"slide":3,"shape":2}', c.toolCtx)
+
+    expect(out.isError).toBe(false)
+    expect(adapter.renderImage).toHaveBeenCalledWith({ slide: 3, shape: 2 })
+    expect(out.content).toBe(
+      'Attached image slide-3-shape-2.png (id: att-slide-3-shape-2.png): a PNG render of shape 2 on slide 3. Look at the image to answer questions about visual content.',
+    )
+    expect(out.attachments).toEqual([
+      {
+        id: 'att-slide-3-shape-2.png',
+        fileName: 'slide-3-shape-2.png',
+        kind: 'image',
+        mimeType: 'image/png',
+        tokenEstimate: 0,
+      },
+    ])
+    // What went up is the decoded PNG (70 bytes), named for what it shows.
+    const file = upload.mock.calls[0][0]
+    expect(file.name).toBe('slide-3-shape-2.png')
+    expect(file.type).toBe('image/png')
+    expect(file.size).toBe(70)
+    // Reading is not editing: nothing is staged, even in propose mode.
+    expect(c.proposed).toHaveLength(0)
+  })
+
+  it('renders the slide the user is on when no slide is named', async () => {
+    const { adapter } = renderAdapter()
+    const out = await executeDocumentTool('read_image', '{}', ctx('direct', adapter).toolCtx)
+    expect(adapter.renderImage).toHaveBeenCalledWith({})
+    expect(out.isError).toBe(false)
+    expect(out.content).toContain(
+      'Attached image slide-current.png (id: att-slide-current.png): a PNG render of the current',
+    )
+    expect(out.attachments?.[0].fileName).toBe('slide-current.png')
+  })
+
+  it('needs a slide number alongside a shape number', async () => {
+    const { adapter } = renderAdapter()
+    const out = await executeDocumentTool(
+      'read_image',
+      '{"shape":1}',
+      ctx('direct', adapter).toolCtx,
+    )
+    expect(out.isError).toBe(true)
+    expect(out.content).toContain('A shape number needs its slide')
+    expect(adapter.renderImage).not.toHaveBeenCalled()
+    expect(vi.mocked(uploadAttachment)).not.toHaveBeenCalled()
+  })
+
+  it('refuses numbers that are not whole and zero or greater', async () => {
+    const { adapter } = renderAdapter()
+    for (const args of ['{"slide":-1}', '{"slide":"first"}', '{"slide":0,"shape":1.5}']) {
+      const out = await executeDocumentTool('read_image', args, ctx('direct', adapter).toolCtx)
+      expect(out.isError).toBe(true)
+    }
+    expect(adapter.renderImage).not.toHaveBeenCalled()
+  })
+
+  // A render the model never receives is no use, so a failed upload is an
+  // error, not a success with nothing attached.
+  it('reports a failed upload as an error with nothing attached', async () => {
+    const { adapter } = renderAdapter()
+    const upload = vi.mocked(uploadAttachment)
+
+    upload.mockRejectedValueOnce(new Error('Attachment too large'))
+    const failed = await executeDocumentTool(
+      'read_image',
+      '{"slide":0}',
+      ctx('direct', adapter).toolCtx,
+    )
+    expect(failed.isError).toBe(true)
+    expect(failed.content).toBe('Attachment too large')
+    expect(failed.attachments).toBeUndefined()
+
+    // The API client throws plain { code, message } objects, not Errors.
+    upload.mockRejectedValueOnce({ code: 'network', message: 'network error' })
+    const offline = await executeDocumentTool(
+      'read_image',
+      '{"slide":0}',
+      ctx('direct', adapter).toolCtx,
+    )
+    expect(offline.isError).toBe(true)
+    expect(offline.content).toBe('network error')
+  })
+
+  it('reports a failed render as an error', async () => {
+    const { adapter } = fakeAdapter({
+      host: 'powerpoint',
+      renderImage: vi.fn(async () => {
+        throw new Error('Rendering a slide needs PowerPointApi 1.8 or newer.')
+      }),
+    })
+    const out = await executeDocumentTool('read_image', '{}', ctx('direct', adapter).toolCtx)
+    expect(out.isError).toBe(true)
+    expect(out.content).toBe('Rendering a slide needs PowerPointApi 1.8 or newer.')
+    expect(vi.mocked(uploadAttachment)).not.toHaveBeenCalled()
+  })
+
+  it('says so outside PowerPoint', async () => {
+    const word = fakeAdapter({ renderImage: vi.fn() })
+    const wordOut = await executeDocumentTool(
+      'read_image',
+      '{}',
+      ctx('direct', word.adapter).toolCtx,
+    )
+    expect(wordOut).toEqual({
+      content: 'read_image is only available in PowerPoint.',
+      isError: true,
+    })
+    expect(word.adapter.renderImage).not.toHaveBeenCalled()
+
+    // A PowerPoint adapter too old to render answers the same way.
+    const bare = fakeAdapter({ host: 'powerpoint' })
+    expect(bare.adapter.renderImage).toBeUndefined()
+    const bareOut = await executeDocumentTool(
+      'read_image',
+      '{}',
+      ctx('direct', bare.adapter).toolCtx,
+    )
+    expect(bareOut).toEqual(wordOut)
   })
 })

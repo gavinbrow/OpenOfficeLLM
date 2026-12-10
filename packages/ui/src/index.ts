@@ -27,9 +27,17 @@ export {
   type SnapshotPayload,
   type ApplyResult,
   type SearchHit,
+  type RenderedImage,
 } from './host/adapter'
 
-export { configureApi, apiUrl, getAuthToken } from './api/client'
+export {
+  configureApi,
+  apiUrl,
+  getAuthToken,
+  uploadAttachment,
+  getAttachmentBytes,
+  type AttachmentUploadResult,
+} from './api/client'
 export { useChatStore } from './store/chatStore'
 export { useSettingsStore } from './store/settingsStore'
 export { useUiStore } from './store/uiStore'

@@ -216,3 +216,19 @@
 .hljs-attribute {
   @apply text-warn;
 }
+
+/* KaTeX output. A wide equation scrolls inside its own row instead of
+   widening the message bubble.
+
+   KaTeX's own stylesheet is loaded after this one — the shells import this
+   file before anything in the UI, and it is the Markdown component that pulls
+   KaTeX in — so the font-size override carries one class more than `.katex`
+   to win the cascade against KaTeX's `font: 1.21em …`. */
+.katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25rem 0;
+}
+:root .katex {
+  font-size: 1.05em;
+}

@@ -842,6 +842,9 @@ async function runAgentLoop(set: SetState, get: GetState, opts: TurnOptions): Pr
           toolCallId: call.id,
           toolName: call.name,
           createdAt: nowMs(),
+          ...(outcome.attachments && outcome.attachments.length > 0
+            ? { attachments: outcome.attachments }
+            : {}),
         }
         appendMessage(set, conversationId, toolMsg)
         toolMessages.push({
@@ -849,6 +852,9 @@ async function runAgentLoop(set: SetState, get: GetState, opts: TurnOptions): Pr
           content: outcome.content,
           toolCallId: call.id,
           toolName: call.name,
+          ...(outcome.attachments && outcome.attachments.length > 0
+            ? { attachments: outcome.attachments }
+            : {}),
         })
       }
       set({ runningTool: null })
@@ -904,6 +910,7 @@ async function runOneRound(
       ...(m.toolCalls ? { toolCalls: m.toolCalls } : {}),
       ...(m.toolCallId ? { toolCallId: m.toolCallId } : {}),
       ...(m.toolName ? { toolName: m.toolName } : {}),
+      ...(m.attachments && m.attachments.length > 0 ? { attachments: m.attachments } : {}),
     })),
   }
 
@@ -1006,7 +1013,7 @@ async function runOneRound(
 async function executeToolCall(
   call: ToolCall,
   mode: EditMode,
-): Promise<{ content: string; isError: boolean }> {
+): Promise<{ content: string; isError: boolean; attachments?: AttachmentRef[] }> {
   if (call.name.startsWith('mcp__')) {
     // MCP tools run in the host service, which enforces consent. MCP output is
     // untrusted data: it comes back as a tool result for the model to read, and
@@ -1014,7 +1021,13 @@ async function executeToolCall(
     // still passes through the active edit mode.
     try {
       const result = await callMcpTool(call.name, safeParse(call.arguments))
-      return { content: result.content, isError: result.isError }
+      return {
+        content: result.content,
+        isError: result.isError,
+        ...(result.attachments && result.attachments.length > 0
+          ? { attachments: result.attachments }
+          : {}),
+      }
     } catch (e) {
       return { content: `MCP call failed: ${(e as Error).message}`, isError: true }
     }

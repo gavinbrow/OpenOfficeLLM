@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import type { ChatMessage } from '@openofficellm/shared'
+import type { AttachmentRef, ChatMessage } from '@openofficellm/shared'
 import { buildTranscript, summarizeArgs, type TranscriptRow } from '../ToolActivity'
 
 const OPTS = { showReasoning: true }
@@ -132,6 +132,64 @@ describe('buildTranscript', () => {
     const msg: ChatMessage = { id: 'a1', role: 'assistant', content: '', reasoning: 'hmm' }
     expect(buildTranscript([msg], { showReasoning: true }).map((r) => r.kind)).toEqual(['message'])
     expect(buildTranscript([msg], { showReasoning: false })).toEqual([])
+  })
+
+  // A tool that returns an image attaches it by ref rather than putting
+  // anything in its result text, so without a count the row would look the
+  // same as a call that returned nothing visual.
+  describe('image attachments', () => {
+    function images(...ids: string[]): AttachmentRef[] {
+      return ids.map((id) => ({
+        id,
+        fileName: `${id}.png`,
+        kind: 'image',
+        mimeType: 'image/png',
+        tokenEstimate: 0,
+      }))
+    }
+
+    function resultWith(attachments: AttachmentRef[]): ChatMessage {
+      return { ...toolResult('t1', 'c1', 'read_image', 'Slide 1'), attachments }
+    }
+
+    function stepsFor(result: ChatMessage) {
+      const rows = buildTranscript(
+        [assistant('a1', '', [['c1', 'read_image', '{}']]), result],
+        OPTS,
+      )
+      return activityAt(rows, 0).steps
+    }
+
+    it('counts the images on a tool result', () => {
+      const [step] = stepsFor(resultWith(images('a', 'b')))
+      expect(step.result).toBe('Slide 1')
+      expect(step.imageCount).toBe(2)
+    })
+
+    it('counts only image attachments', () => {
+      const text: AttachmentRef = {
+        id: 'c',
+        fileName: 'notes.txt',
+        kind: 'text',
+        mimeType: 'text/plain',
+        tokenEstimate: 5,
+      }
+      const [step] = stepsFor(resultWith([text, ...images('a')]))
+      expect(step.imageCount).toBe(1)
+    })
+
+    it('sets no imageCount on a result that carries none', () => {
+      const [step] = stepsFor(resultWith([]))
+      expect(step.result).toBe('Slide 1')
+      expect('imageCount' in step).toBe(false)
+    })
+
+    it('counts the images on a result whose call never arrived', () => {
+      const rows = buildTranscript([resultWith(images('a'))], OPTS)
+      const step = activityAt(rows, 0).steps[0]
+      expect(step.name).toBe('read_image')
+      expect(step.imageCount).toBe(1)
+    })
   })
 })
 

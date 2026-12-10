@@ -1,5 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import type { AttachmentRef, ChatRequest, DocumentContext } from '@openofficellm/shared'
+import type {
+  AttachmentRef,
+  ChatMessage,
+  ChatRequest,
+  DocumentContext,
+} from '@openofficellm/shared'
 
 // buildAttachmentPayload reaches into the on-disk attachment store (getMeta /
 // getBytes) and the OCR worker (extractTextOcr). Mock the whole barrel so the
@@ -20,6 +25,8 @@ import {
   renderContextSection,
   withSystemPrompt,
   buildAttachmentPayload,
+  inlineToolAttachments,
+  clearOcrCache,
 } from '../prompt.js'
 import { getMeta, getBytes, extractTextOcr } from '../attachments/index.js'
 
@@ -115,6 +122,15 @@ describe('buildSystemPrompt', () => {
   it('appends the skill prompt', () => {
     const out = buildSystemPrompt({ req: req(), hasTools: false, skillPrompt: 'BE TERSE' })
     expect(out).toContain('BE TERSE')
+  })
+
+  // The backslash is the point: a string-escape slip would quietly tell the
+  // model to write `ce{...}`, which is not a formula.
+  it('tells the model how to write math and chemical formulas', () => {
+    const out = buildSystemPrompt({ req: req(), hasTools: false })
+    expect(out).toContain('$...$ inline')
+    expect(out).toContain('$$...$$')
+    expect(out).toContain('\\ce{...}')
   })
 })
 
@@ -436,5 +452,408 @@ describe('buildAttachmentPayload', () => {
       visionCapable: false,
     })
     expect(out.systemSection).toBeNull()
+  })
+})
+
+// A tool that returns an image (a slide, a chart) stores it host-side and puts
+// only a ref on its tool message. No provider takes an image on a tool
+// message, so the host reshapes the history before it goes upstream.
+describe('inlineToolAttachments', () => {
+  function imageRef(id: string, fileName: string): AttachmentRef {
+    return ref({ id, fileName, kind: 'image', mimeType: 'image/png', tokenEstimate: 0 })
+  }
+
+  function storedImage(id: string, fileName: string, bytes = 'px'): void {
+    vi.mocked(getMeta).mockReturnValue({
+      id,
+      fileName,
+      mimeType: 'image/png',
+      kind: 'image',
+      tokenEstimate: 0,
+      path: `/tmp/${id}/${fileName}`,
+    })
+    vi.mocked(getBytes).mockReturnValue({ buffer: Buffer.from(bytes), mimeType: 'image/png' })
+  }
+
+  /** Store one image per id, each named `<id>.png` with `<id>` for its bytes.
+   *  Any other id resolves to nothing, as it would in the real store. */
+  function storedImages(...ids: string[]): void {
+    vi.mocked(getMeta).mockImplementation((id) =>
+      ids.includes(id)
+        ? {
+            id,
+            fileName: `${id}.png`,
+            mimeType: 'image/png',
+            kind: 'image',
+            tokenEstimate: 0,
+            path: `/tmp/${id}/${id}.png`,
+          }
+        : null,
+    )
+    vi.mocked(getBytes).mockImplementation((id) =>
+      ids.includes(id) ? { buffer: Buffer.from(id), mimeType: 'image/png' } : null,
+    )
+  }
+
+  /** A finished one-call run, with `attachments` on the tool result. */
+  function run(attachments: AttachmentRef[]): ChatMessage[] {
+    return [
+      { role: 'user', content: 'what is on the slide?' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'c1', name: 'read_image', arguments: '{"slide":1}' }],
+      },
+      {
+        role: 'tool',
+        content: 'Slide 1',
+        toolCallId: 'c1',
+        toolName: 'read_image',
+        ...(attachments.length > 0 ? { attachments } : {}),
+      },
+      { role: 'assistant', content: 'A bar chart.' },
+    ]
+  }
+
+  /** A finished parallel run: one assistant turn calls two tools, and each
+   *  result is its own tool message. */
+  function parallelRun(first: AttachmentRef[], second: AttachmentRef[]): ChatMessage[] {
+    return [
+      { role: 'user', content: 'what is on each slide?' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [
+          { id: 'c1', name: 'read_slide', arguments: '{"slide":1}' },
+          { id: 'c2', name: 'read_chart', arguments: '{"slide":2}' },
+        ],
+      },
+      {
+        role: 'tool',
+        content: 'Slide 1',
+        toolCallId: 'c1',
+        toolName: 'read_slide',
+        ...(first.length > 0 ? { attachments: first } : {}),
+      },
+      {
+        role: 'tool',
+        content: 'Slide 2',
+        toolCallId: 'c2',
+        toolName: 'read_chart',
+        ...(second.length > 0 ? { attachments: second } : {}),
+      },
+      { role: 'assistant', content: 'Two charts.' },
+    ]
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    // The OCR cache is module-level, so clearing the mocks does not reset it.
+    clearOcrCache()
+  })
+
+  it('gives a vision model the image in a user message right after the tool result', async () => {
+    storedImage('att-img', 'slide.png')
+
+    const out = await inlineToolAttachments(run([imageRef('att-img', 'slide.png')]), true)
+
+    expect(out.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'user', 'assistant'])
+    expect(out[2].content).toBe(
+      'Slide 1\n\n[Attached image: slide.png — shown in an image message below.]',
+    )
+    expect(out[3].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('px').toString('base64') },
+      { type: 'text', text: '[Image attached by tool read_image: slide.png]' },
+    ])
+    expect(extractTextOcr).not.toHaveBeenCalled()
+  })
+
+  it('OCRs the image into the tool result for a model without vision', async () => {
+    storedImage('att-img', 'scan.png')
+    vi.mocked(extractTextOcr).mockResolvedValue('Q3 revenue')
+
+    const out = await inlineToolAttachments(run([imageRef('att-img', 'scan.png')]), false)
+
+    expect(out.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'assistant'])
+    expect(out[2].content).toBe('Slide 1\n\n[Text read from attached image scan.png]\nQ3 revenue')
+    expect(extractTextOcr).toHaveBeenCalledWith(Buffer.from('px'), 'image/png')
+  })
+
+  it('says so when OCR finds no text', async () => {
+    storedImage('att-img', 'blank.png')
+    vi.mocked(extractTextOcr).mockResolvedValue('  ')
+
+    const out = await inlineToolAttachments(run([imageRef('att-img', 'blank.png')]), false)
+
+    expect(out[2].content).toBe(
+      'Slide 1\n\n[Text read from attached image blank.png]\n(OCR found no text in this image.)',
+    )
+  })
+
+  it('records an OCR failure in the tool result rather than failing the turn', async () => {
+    storedImage('att-img', 'broken.png')
+    vi.mocked(extractTextOcr).mockRejectedValue(new Error('ocr crash'))
+
+    const out = await inlineToolAttachments(run([imageRef('att-img', 'broken.png')]), false)
+
+    expect(out[2].content).toBe(
+      'Slide 1\n\n[Text read from attached image broken.png]\n(OCR failed on this image.)',
+    )
+  })
+
+  // Every round re-sends the whole history, so without the cache a tool image
+  // still in it would go back through OCR on each one.
+  it('OCRs a tool image once and reuses the text on the next round', async () => {
+    storedImage('att-img', 'scan.png')
+    vi.mocked(extractTextOcr).mockResolvedValue('Q3 revenue')
+    const messages = run([imageRef('att-img', 'scan.png')])
+
+    const first = await inlineToolAttachments(messages, false)
+    const second = await inlineToolAttachments(messages, false)
+
+    expect(extractTextOcr).toHaveBeenCalledTimes(1)
+    expect(second[2].content).toBe(first[2].content)
+  })
+
+  it('caches an empty OCR result too', async () => {
+    storedImage('att-img', 'blank.png')
+    vi.mocked(extractTextOcr).mockResolvedValue('')
+    const messages = run([imageRef('att-img', 'blank.png')])
+
+    await inlineToolAttachments(messages, false)
+    const second = await inlineToolAttachments(messages, false)
+
+    expect(extractTextOcr).toHaveBeenCalledTimes(1)
+    expect(second[2].content).toBe(
+      'Slide 1\n\n[Text read from attached image blank.png]\n(OCR found no text in this image.)',
+    )
+  })
+
+  it('does not cache a failed OCR, so the next round tries again', async () => {
+    storedImage('att-img', 'broken.png')
+    vi.mocked(extractTextOcr).mockRejectedValueOnce(new Error('ocr crash'))
+    const messages = run([imageRef('att-img', 'broken.png')])
+
+    const first = await inlineToolAttachments(messages, false)
+    vi.mocked(extractTextOcr).mockResolvedValue('recovered text')
+    const second = await inlineToolAttachments(messages, false)
+
+    expect(extractTextOcr).toHaveBeenCalledTimes(2)
+    expect(first[2].content).toContain('(OCR failed on this image.)')
+    expect(second[2].content).toBe(
+      'Slide 1\n\n[Text read from attached image broken.png]\nrecovered text',
+    )
+  })
+
+  // The attachment store is wiped on host startup, so a tool image from an
+  // earlier session is gone while the chat that references it survives.
+  it('tells the model when an attached image is no longer stored', async () => {
+    vi.mocked(getMeta).mockReturnValue(null)
+
+    const out = await inlineToolAttachments(run([imageRef('att-gone', 'slide.png')]), true)
+
+    expect(out).toHaveLength(4)
+    expect(out[2].content).toBe('Slide 1\n\n[Attached image slide.png is no longer available.]')
+    expect(getBytes).not.toHaveBeenCalled()
+  })
+
+  it('treats an attachment whose file is missing the same way', async () => {
+    storedImage('att-img', 'slide.png')
+    vi.mocked(getBytes).mockReturnValue(null)
+
+    const out = await inlineToolAttachments(run([imageRef('att-img', 'slide.png')]), true)
+
+    expect(out).toHaveLength(4)
+    expect(out[2].content).toBe('Slide 1\n\n[Attached image slide.png is no longer available.]')
+  })
+
+  it('puts every image of one tool result in a single follow-up message', async () => {
+    storedImages('a', 'b')
+
+    const out = await inlineToolAttachments(
+      run([imageRef('a', 'a.png'), imageRef('b', 'b.png')]),
+      true,
+    )
+
+    expect(out).toHaveLength(5)
+    expect(out[2].content).toBe(
+      'Slide 1\n\n[Attached image: a.png — shown in an image message below.]' +
+        '\n\n[Attached image: b.png — shown in an image message below.]',
+    )
+    expect(out[3].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('a').toString('base64') },
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('b').toString('base64') },
+      { type: 'text', text: '[Images attached by tool read_image: a.png, b.png]' },
+    ])
+  })
+
+  // A parallel run answers one assistant turn with several tool messages, and
+  // an OpenAI-compatible endpoint requires all of them before any other role:
+  // an image message between two of the results made the request invalid.
+  it('collects the images of a parallel run into one user message after its last tool result', async () => {
+    storedImages('a', 'b')
+
+    const out = await inlineToolAttachments(
+      parallelRun([imageRef('a', 'a.png')], [imageRef('b', 'b.png')]),
+      true,
+    )
+
+    expect(out.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'tool',
+      'user',
+      'assistant',
+    ])
+    expect(out[2].content).toBe(
+      'Slide 1\n\n[Attached image: a.png — shown in an image message below.]',
+    )
+    expect(out[3].content).toBe(
+      'Slide 2\n\n[Attached image: b.png — shown in an image message below.]',
+    )
+    expect(out[4].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('a').toString('base64') },
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('b').toString('base64') },
+      {
+        type: 'text',
+        text: '[Images attached by tools read_slide (a.png), read_chart (b.png)]',
+      },
+    ])
+  })
+
+  it('places the image message after a later tool result that carries no image', async () => {
+    storedImages('a')
+
+    const out = await inlineToolAttachments(parallelRun([imageRef('a', 'a.png')], []), true)
+
+    expect(out.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'tool',
+      'user',
+      'assistant',
+    ])
+    expect(out[3].content).toBe('Slide 2')
+    expect(out[4].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('a').toString('base64') },
+      { type: 'text', text: '[Image attached by tool read_slide: a.png]' },
+    ])
+  })
+
+  // The round after a tool call ends with its tool results, so this is the
+  // shape the image message usually lands in.
+  it('appends the image message when the run ends the history', async () => {
+    storedImages('a')
+
+    const out = await inlineToolAttachments(
+      parallelRun([imageRef('a', 'a.png')], []).slice(0, -1),
+      true,
+    )
+
+    expect(out.map((m) => m.role)).toEqual(['user', 'assistant', 'tool', 'tool', 'user'])
+    expect(out[4].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('a').toString('base64') },
+      { type: 'text', text: '[Image attached by tool read_slide: a.png]' },
+    ])
+  })
+
+  it('emits one image message per run of tool messages', async () => {
+    storedImages('a', 'b')
+    const secondRun = parallelRun([imageRef('b', 'b.png')], []).slice(1)
+
+    const out = await inlineToolAttachments([...run([imageRef('a', 'a.png')]), ...secondRun], true)
+
+    expect(out.map((m) => m.role)).toEqual([
+      'user',
+      'assistant',
+      'tool',
+      'user',
+      'assistant',
+      'assistant',
+      'tool',
+      'tool',
+      'user',
+      'assistant',
+    ])
+    expect(out[3].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('a').toString('base64') },
+      { type: 'text', text: '[Image attached by tool read_image: a.png]' },
+    ])
+    expect(out[8].content).toEqual([
+      { type: 'image', mimeType: 'image/png', data: Buffer.from('b').toString('base64') },
+      { type: 'text', text: '[Image attached by tool read_slide: b.png]' },
+    ])
+  })
+
+  it('leaves every other message as the same object, in order', async () => {
+    const messages: ChatMessage[] = [
+      { role: 'user', content: 'hi' },
+      { role: 'assistant', content: 'A bar chart.', reasoning: 'scratchpad' },
+      // A tool result that carries an empty list is not carrying anything.
+      {
+        role: 'tool',
+        content: 'Slide 1',
+        toolCallId: 'c1',
+        toolName: 'read_image',
+        attachments: [],
+      },
+      { role: 'user', content: [{ type: 'text', text: 'and the next slide?' }] },
+    ]
+
+    const out = await inlineToolAttachments(messages, true)
+
+    expect(out).toHaveLength(messages.length)
+    messages.forEach((m, i) => expect(out[i]).toBe(m))
+    expect(getMeta).not.toHaveBeenCalled()
+  })
+
+  it('appends the extracted text of a text attachment', async () => {
+    vi.mocked(getMeta).mockReturnValue({
+      id: 'att-txt',
+      fileName: 'notes.txt',
+      mimeType: 'text/plain',
+      kind: 'text',
+      tokenEstimate: 5,
+      text: 'the extracted text',
+      path: '/tmp/att-txt/notes.txt',
+    })
+    vi.mocked(getBytes).mockReturnValue({ buffer: Buffer.from('x'), mimeType: 'text/plain' })
+
+    const out = await inlineToolAttachments(
+      run([ref({ id: 'att-txt', fileName: 'notes.txt' })]),
+      true,
+    )
+
+    expect(out).toHaveLength(4)
+    expect(out[2].content).toBe('Slide 1\n\nthe extracted text')
+  })
+
+  it('names the tool generically when the result carries no tool name', async () => {
+    storedImage('att-img', 'slide.png')
+    const messages = run([imageRef('att-img', 'slide.png')])
+    delete messages[2].toolName
+
+    const out = await inlineToolAttachments(messages, true)
+
+    expect(out[3].content).toContainEqual({
+      type: 'text',
+      text: '[Image attached by tool tool: slide.png]',
+    })
+  })
+
+  it('flattens a tool result that arrived as content blocks', async () => {
+    storedImage('att-img', 'slide.png')
+    vi.mocked(extractTextOcr).mockResolvedValue('ocr text')
+    const messages = run([imageRef('att-img', 'slide.png')])
+    messages[2].content = [
+      { type: 'text', text: 'Slide ' },
+      { type: 'text', text: '1' },
+    ]
+
+    const out = await inlineToolAttachments(messages, false)
+
+    expect(out[2].content).toBe('Slide 1\n\n[Text read from attached image slide.png]\nocr text')
   })
 })

@@ -40,7 +40,12 @@ import { GoogleAdapter } from './providers/google.js'
 import { discoverProviders, startDiscoveryLoop, stopDiscoveryLoop } from './providers/discovery.js'
 import { listAllModels, bustModelCache, resolveProviderForModel } from './models-cache.js'
 import { newRequest, cancelRequest, completeRequest, wrapStream } from './chat-sessions.js'
-import { buildSystemPrompt, withSystemPrompt, buildAttachmentPayload } from './prompt.js'
+import {
+  buildSystemPrompt,
+  withSystemPrompt,
+  buildAttachmentPayload,
+  inlineToolAttachments,
+} from './prompt.js'
 import { splitReasoning } from './providers/reasoning.js'
 import {
   getSkills,
@@ -498,9 +503,15 @@ export async function startServer(
       // can be appended to the system prompt, and before
       // `withSystemPrompt` so image blocks can be injected into the first
       // user message.
+      //
+      // Vision is a per-model property where the provider can say so
+      // (Ollama), and an adapter-wide one everywhere else.
+      const visionCapable = provider.supportsVision
+        ? await provider.supportsVision(reqBody.model)
+        : provider.capabilities.vision
       const attachmentPayload = await buildAttachmentPayload({
         req: reqBody,
-        visionCapable: provider.capabilities.vision,
+        visionCapable,
       })
 
       const systemPrompt = buildSystemPrompt({
@@ -534,6 +545,11 @@ export async function startServer(
           }
         }
       }
+
+      // Images a tool call produced ride on their tool messages as attachment
+      // refs. No provider takes them there, so they move into a follow-up
+      // user message (vision model) or into the tool result as OCR'd text.
+      reqBody.messages = await inlineToolAttachments(reqBody.messages, visionCapable)
 
       // Forward client-disconnect to the upstream provider fetch. Hono's
       // streamSSE does not wire c.req.raw.signal to the AbortController on

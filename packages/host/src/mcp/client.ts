@@ -8,11 +8,19 @@
 // No SDK dependency. The MCP TypeScript SDK pulls a large tree into a process
 // that already holds the user's API keys, for three method calls we can write
 // in a page.
+//
+// Pictures in a tool result never travel as text. An image part is stored in
+// the attachment store and mentioned by name, and a text part that is nothing
+// but an image URL is fetched and stored the same way, so the pane can inline
+// the picture for a vision model without base64 ever passing through the
+// transcript.
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import type { McpServerConfig, McpTool } from '@openofficellm/shared'
+import type { AttachmentRef, McpServerConfig, McpTool } from '@openofficellm/shared'
+import { saveAttachment } from '../attachments/store.js'
 import { logger } from '../logging.js'
 import { HOST_VERSION } from '../paths.js'
+import { downloadImage, MAX_IMAGE_BYTES, sniffImageMime } from './image-url.js'
 
 const PROTOCOL_VERSION = '2024-11-05'
 const CLIENT_INFO = { name: 'OpenOfficeLLM', version: HOST_VERSION }
@@ -32,6 +40,79 @@ interface JsonRpcResponse {
 export interface McpToolResult {
   content: string
   isError: boolean
+  /** Pictures the tool returned, kept in the attachment store and known to
+   *  the pane only by id. */
+  attachments?: AttachmentRef[]
+}
+
+/** One entry of a tool result's `content` array. Only the types this client
+ *  acts on are described; an `audio` or `resource` part contributes no text. */
+interface McpContentPart {
+  type?: string
+  text?: string
+  data?: string
+  mimeType?: string
+}
+
+/** A text part that is a URL and nothing else is read as a pointer to a
+ *  picture: a chart server returns exactly that, with no image part at all. */
+const BARE_URL = /^https?:\/\/\S+$/i
+
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/
+
+/** Decode an image part, or return null when it is not a picture that can be
+ *  stored: a type that is not an image, a payload that is not base64, or more
+ *  bytes than the client is willing to keep.
+ *
+ *  The type returned is read from the bytes when they can be recognised, and
+ *  is the part's declared type only otherwise. A server that labels a PNG as
+ *  `image/jpeg` must not have it stored that way: a provider checks the media
+ *  type against the bytes and refuses the mismatch. */
+function decodeImagePart(part: McpContentPart): { buffer: Buffer; mimeType: string } | null {
+  const declared = typeof part.mimeType === 'string' ? part.mimeType.toLowerCase() : ''
+  if (!declared.startsWith('image/') || typeof part.data !== 'string') return null
+  // Base64 is sometimes line-wrapped; whitespace is never part of the payload.
+  const data = part.data.replace(/\s+/g, '')
+  // Judged by length before decoding, so an oversized payload is never turned
+  // into a buffer only to be discarded.
+  if (data.length === 0 || data.length > Math.ceil(MAX_IMAGE_BYTES / 3) * 4) return null
+  // Buffer.from drops characters outside the base64 alphabet without complaint.
+  // Without this check a corrupted payload would be stored as a truncated image.
+  if (!BASE64.test(data)) return null
+  const buffer = Buffer.from(data, 'base64')
+  const mimeType = sniffImageMime(buffer) ?? declared
+  return buffer.byteLength <= MAX_IMAGE_BYTES ? { buffer, mimeType } : null
+}
+
+/** File extension for an image MIME type. A type with no extension of its own
+ *  is stored as generic binary rather than under a suffix its bytes lack. */
+function imageExtension(mimeType: string): string {
+  switch (mimeType.split('/')[1]) {
+    case 'png':
+      return 'png'
+    case 'jpeg':
+      return 'jpg'
+    case 'gif':
+      return 'gif'
+    case 'webp':
+      return 'webp'
+    case 'svg+xml':
+      return 'svg'
+    default:
+      return 'bin'
+  }
+}
+
+/** The ref the pane needs to show a stored picture, in the shape every other
+ *  image attachment uses. */
+function attachmentRef(saved: ReturnType<typeof saveAttachment>): AttachmentRef {
+  return {
+    id: saved.id,
+    fileName: saved.fileName,
+    kind: saved.kind,
+    mimeType: saved.mimeType,
+    tokenEstimate: 0,
+  }
 }
 
 export interface Transport {
@@ -42,6 +123,20 @@ export interface Transport {
 }
 
 // ─── stdio ───────────────────────────────────────────────────────────────
+
+/** Quote one command or argument for the shell that spawns a stdio server on
+ *  Windows. Node joins the command and the args with bare spaces and leaves
+ *  the quoting to cmd.exe, so a path with a space in it — a python under the
+ *  user profile, an allowed directory — arrived cut in two. A value with
+ *  whitespace or a quote in it is wrapped in double quotes, with embedded
+ *  quotes escaped; anything else, including a value already quoted, is left
+ *  as it is. An empty value becomes `""` so it still counts as an argument. */
+export function quoteWindowsShellArg(value: string): string {
+  const quoted = value.length >= 2 && value.startsWith('"') && value.endsWith('"')
+  if (quoted) return value
+  if (value === '' || /[\s"]/.test(value)) return `"${value.replace(/"/g, '\\"')}"`
+  return value
+}
 
 class StdioTransport implements Transport {
   private child: ChildProcessWithoutNullStreams | null = null
@@ -56,15 +151,23 @@ class StdioTransport implements Transport {
 
   async start(): Promise<void> {
     if (!this.cfg.command) throw new Error('stdio server has no command')
-    const child = spawn(this.cfg.command, this.cfg.args ?? [], {
-      // Inherit the host's environment so servers find node/python on PATH,
-      // then layer the server's own vars on top.
-      env: { ...process.env, ...(this.cfg.env ?? {}) },
-      stdio: ['pipe', 'pipe', 'pipe'],
-      // Without this, a server whose command is a .cmd shim (every npx-based
-      // server on Windows) fails to spawn with ENOENT.
-      shell: process.platform === 'win32',
-    }) as ChildProcessWithoutNullStreams
+    // Under a shell Node only joins the command and the args with spaces, so
+    // each one is quoted before cmd.exe can split a path at a space.
+    const shell = process.platform === 'win32'
+    const args = this.cfg.args ?? []
+    const child = spawn(
+      shell ? quoteWindowsShellArg(this.cfg.command) : this.cfg.command,
+      shell ? args.map(quoteWindowsShellArg) : args,
+      {
+        // Inherit the host's environment so servers find node/python on PATH,
+        // then layer the server's own vars on top.
+        env: { ...process.env, ...(this.cfg.env ?? {}) },
+        stdio: ['pipe', 'pipe', 'pipe'],
+        // Without this, a server whose command is a .cmd shim (every npx-based
+        // server on Windows) fails to spawn with ENOENT.
+        shell,
+      },
+    ) as ChildProcessWithoutNullStreams
     this.child = child
 
     child.stdout.setEncoding('utf8')
@@ -327,16 +430,51 @@ export class McpClient {
       name,
       arguments: args,
     })) as {
-      content?: Array<{ type?: string; text?: string }>
+      content?: McpContentPart[]
       isError?: boolean
     }
-    const parts = (result?.content ?? [])
-      .map((c) => (c.type === 'text' && typeof c.text === 'string' ? c.text : ''))
-      .filter(Boolean)
-    return {
-      content: parts.join('\n') || '(tool returned no textual content)',
-      isError: result?.isError === true,
+    const texts: string[] = []
+    const attachments: AttachmentRef[] = []
+    const parts = result?.content ?? []
+    for (const [index, part] of parts.entries()) {
+      if (part.type === 'image') {
+        const image = decodeImagePart(part)
+        const saved = image ? this.storeImage(name, index, image) : null
+        texts.push(
+          saved
+            ? `[attached image: ${saved.fileName} (id: ${saved.id})]`
+            : '[image from tool skipped: invalid or larger than 20 MB]',
+        )
+        if (saved) attachments.push(attachmentRef(saved))
+      } else if (part.type === 'text' && part.text) {
+        texts.push(part.text)
+        // The URL stays in the text whatever happens: a picture that could not
+        // be fetched is still a link the model can read out.
+        const url = part.text.trim()
+        const image = BARE_URL.test(url) ? await downloadImage(url) : null
+        const saved = image ? this.storeImage(name, index, image) : null
+        if (saved) {
+          texts.push(`[attached image: ${saved.fileName} (id: ${saved.id}, from ${url})]`)
+          attachments.push(attachmentRef(saved))
+        }
+      }
     }
+    return {
+      content: texts.join('\n') || '(tool returned no textual content)',
+      isError: result?.isError === true,
+      ...(attachments.length > 0 ? { attachments } : {}),
+    }
+  }
+
+  /** Keep a picture the tool produced in the attachment store, under a name
+   *  that says which server and tool it came from. The part's index keeps
+   *  several pictures from one call apart. */
+  private storeImage(tool: string, index: number, image: { buffer: Buffer; mimeType: string }) {
+    return saveAttachment({
+      name: `mcp-${this.cfg.id}-${tool.replace(/[^a-zA-Z0-9_-]/g, '-')}-${index}.${imageExtension(image.mimeType)}`,
+      type: image.mimeType,
+      buffer: image.buffer,
+    })
   }
 
   async close(): Promise<void> {

@@ -12,13 +12,26 @@
 //
 // Highlighting: rehype-highlight (highlight.js, bundle-friendly). The CSS is
 // in src/index.css.
+//
+// Math: remark-math + rehype-katex (KaTeX). KaTeX runs after sanitizing, so
+// the markup it generates is the one thing that never passes through the
+// schema — `trust: false` keeps TeX from emitting links, classes or raw HTML
+// of its own. LaTeX's `\( \)` and `\[ \]` are rewritten to dollars first, and
+// an open `$$` block is closed while streaming (both in src/util/math.ts).
 
 import { useMemo } from 'react'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import remarkMath from 'remark-math'
 import rehypeHighlight from 'rehype-highlight'
+import rehypeKatex from 'rehype-katex'
 import rehypeSanitize, { defaultSchema } from 'rehype-sanitize'
 import type { Schema } from 'hast-util-sanitize'
+// Side-effect imports: mhchem registers \ce (and \pu) on the katex instance
+// that rehype-katex renders with, and the stylesheet carries KaTeX's fonts.
+import 'katex/contrib/mhchem'
+import 'katex/dist/katex.min.css'
+import { normalizeMathDelimiters, patchUnclosedMath } from '../util/math'
 
 const sanitizeSchema: Schema = {
   ...defaultSchema,
@@ -26,8 +39,13 @@ const sanitizeSchema: Schema = {
     ...defaultSchema.attributes,
     // Keep className regex-restricted for code/pre so a model can't inject
     // arbitrary Tailwind/utility classes (e.g. `class="fixed inset-0"`) that
-    // could overlay the pane. Allow only language- and hljs- prefixed classes.
-    code: [...(defaultSchema.attributes?.code ?? []), ['className', /^language-/]],
+    // could overlay the pane. Allow only language- and hljs- prefixed classes,
+    // plus the math-display/math-inline markers remark-math puts on code.
+    code: [
+      ...(defaultSchema.attributes?.code ?? []),
+      ['className', /^language-/],
+      ['className', /^math-(display|inline)$/],
+    ],
     pre: [...(defaultSchema.attributes?.pre ?? []), ['className', /^hljs-|language-/]],
     span: [...(defaultSchema.attributes?.span ?? []), ['className', /^hljs-/]],
     a: [...(defaultSchema.attributes?.a ?? []), 'href', 'target', 'rel'],
@@ -85,16 +103,17 @@ interface MarkdownProps {
 }
 
 export function Markdown({ content, streaming = false, className }: MarkdownProps) {
-  const patched = useMemo(
-    () => (streaming ? patchUnclosedFence(content) : content),
-    [content, streaming],
-  )
+  const patched = useMemo(() => {
+    const normalized = normalizeMathDelimiters(content)
+    return streaming ? patchUnclosedMath(patchUnclosedFence(normalized)) : normalized
+  }, [content, streaming])
   return (
     <div className={className}>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
+        remarkPlugins={[remarkGfm, remarkMath]}
         rehypePlugins={[
           [rehypeSanitize, sanitizeSchema],
+          [rehypeKatex, { trust: false, strict: 'ignore', throwOnError: false }],
           [rehypeHighlight, { detect: false, ignoreMissing: true }],
         ]}
         components={{

@@ -30,6 +30,13 @@ export interface ApplyResult {
   ok: boolean
 }
 
+/** A slide or shape rendered to an image. `data` is bare base64 — no `data:`
+ *  prefix — so the caller can decode it straight to file bytes. */
+export interface RenderedImage {
+  data: string
+  mimeType: string
+}
+
 export interface HostAdapter {
   readonly host: HostKind
 
@@ -58,6 +65,11 @@ export interface HostAdapter {
   /** Describe the formatting currently in force on a target. Word only —
    *  the tool that calls it is withheld from hosts that do not implement it. */
   readFormatting?(target: TextTarget): Promise<string>
+
+  /** Render a slide — or one shape on it — to a PNG so the model can look at
+   *  it. PowerPoint only: a host that cannot render omits it, and the tool that
+   *  calls it is withheld there. No slide number means the one the user is on. */
+  renderImage?(target: { slide?: number; shape?: number }): Promise<RenderedImage>
 }
 
 export interface SearchHit {

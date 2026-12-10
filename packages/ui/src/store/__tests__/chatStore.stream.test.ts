@@ -6,16 +6,32 @@
 // resets the store explicitly between cases.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
-import { DEFAULT_SETTINGS, type DocumentContext, type StreamEvent } from '@openofficellm/shared'
+import {
+  DEFAULT_SETTINGS,
+  type AttachmentRef,
+  type ChatMessage,
+  type DocumentContext,
+  type StreamEvent,
+  type ToolCall,
+} from '@openofficellm/shared'
 import { openChatStream } from '../../api/stream'
 import type { HostAdapter } from '../../host/adapter'
+import type { ToolOutcome } from '../../host/bridge'
 import { installFakeShell } from '../../test/fakeShell'
 
 vi.mock('../../api/stream', () => ({
   openChatStream: vi.fn(),
 }))
 
+// Only callMcpTool is replaced. The rest of the client stays real, so the
+// other stores the chat loop imports behave as they do in every other test.
+vi.mock('../../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../api/client')>()
+  return { ...actual, callMcpTool: vi.fn() }
+})
+
 import { useChatStore, pruneConversations } from '../chatStore'
+import { callMcpTool } from '../../api/client'
 import { useSettingsStore } from '../settingsStore'
 import { useModelsStore } from '../modelsStore'
 import { useUiStore } from '../uiStore'
@@ -23,6 +39,7 @@ import { useProposalStore } from '../proposalStore'
 import type { Conversation } from '../chatStore'
 
 const openStream = vi.mocked(openChatStream)
+const mcpCall = vi.mocked(callMcpTool)
 
 /** A stream whose events are pushed by the test. */
 function makeStream() {
@@ -97,6 +114,7 @@ beforeEach(() => {
   useUiStore.setState({ toasts: [] })
   useProposalStore.setState({ proposals: [], lastResult: null, applying: false })
   openStream.mockReset()
+  mcpCall.mockReset()
 })
 
 afterEach(() => {
@@ -402,5 +420,119 @@ describe('conversation persistence', () => {
       kind: 'error',
       message: expect.stringMatching(/storage is full/i),
     })
+  })
+})
+
+// A tool that returns an image stores it on the host and hands the pane only
+// a ref. The ref has to survive two trips: onto the transcript message, so the
+// activity row can show it, and onto the next request, so the host can put the
+// image in front of the model.
+describe('tool result attachments', () => {
+  const slideImage: AttachmentRef = {
+    id: 'att-1',
+    fileName: 'slide-1.png',
+    kind: 'image',
+    mimeType: 'image/png',
+    tokenEstimate: 0,
+  }
+
+  /** Drive one tool round: the model calls `toolCall`, the pane runs it, and
+   *  the request the next round opens is captured for inspection. */
+  async function runToolRound(toolCall: ToolCall, outcome: ToolOutcome) {
+    const first = makeStream()
+    const second = makeStream()
+    openStream.mockReturnValueOnce(first.handle).mockReturnValueOnce(second.handle)
+    const exec = vi.fn(async () => outcome)
+    installFakeShell({
+      host: 'powerpoint',
+      adapter: { host: 'powerpoint', getContext: async () => context() } as unknown as HostAdapter,
+      exec,
+    })
+
+    const sending = useChatStore.getState().send('what is on slide 1?')
+    await vi.waitFor(() => expect(openStream).toHaveBeenCalledTimes(1))
+    const conversationId = useChatStore.getState().activeId!
+    first.push({ type: 'tool_call', toolCall })
+    first.push({ type: 'done', requestId: 'r1' })
+    await vi.waitFor(() => expect(openStream).toHaveBeenCalledTimes(2))
+
+    return {
+      sending,
+      second,
+      conversationId,
+      exec,
+      wire: openStream.mock.calls[1][0] as { messages: ChatMessage[] },
+    }
+  }
+
+  function toolMessageOf(messages: ChatMessage[]): ChatMessage | undefined {
+    return messages.find((m) => m.role === 'tool')
+  }
+
+  it("puts a document tool's attachments on the transcript message and the next request", async () => {
+    const { sending, second, conversationId, exec, wire } = await runToolRound(
+      { id: 't1', name: 'read_image', arguments: '{"slide":1}' },
+      { content: 'Slide 1 captured', isError: false, attachments: [slideImage] },
+    )
+
+    expect(exec).toHaveBeenCalledWith('read_image', '{"slide":1}')
+    expect(toolMessageOf(storeMessages(conversationId))).toMatchObject({
+      content: 'Slide 1 captured',
+      toolCallId: 't1',
+      toolName: 'read_image',
+      attachments: [slideImage],
+    })
+    expect(toolMessageOf(wire.messages)?.attachments).toEqual([slideImage])
+
+    // The round boundary flushes the transcript, so the ref is on disk too.
+    const stored = JSON.parse(
+      window.localStorage.getItem('openofficellm:chat.conversations') ?? '[]',
+    ) as Conversation[]
+    const storedChat = stored.find((c) => c.id === conversationId)
+    expect(toolMessageOf(storedChat?.messages ?? [])?.attachments).toEqual([slideImage])
+
+    second.push({ type: 'done', requestId: 'r2' })
+    await sending
+  })
+
+  it("passes an MCP tool's attachments through the same path", async () => {
+    mcpCall.mockResolvedValue({
+      content: 'Screenshot captured',
+      isError: false,
+      attachments: [slideImage],
+    })
+    const toolCall: ToolCall = { id: 't1', name: 'mcp__slides__screenshot', arguments: '{}' }
+
+    const { sending, second, conversationId, exec, wire } = await runToolRound(toolCall, {
+      content: 'unused',
+      isError: false,
+    })
+
+    expect(mcpCall).toHaveBeenCalledWith('mcp__slides__screenshot', {})
+    expect(exec).not.toHaveBeenCalled()
+    expect(toolMessageOf(storeMessages(conversationId))).toMatchObject({
+      content: 'Screenshot captured',
+      toolName: 'mcp__slides__screenshot',
+      attachments: [slideImage],
+    })
+    expect(toolMessageOf(wire.messages)?.attachments).toEqual([slideImage])
+
+    second.push({ type: 'done', requestId: 'r2' })
+    await sending
+  })
+
+  it('leaves the attachments field off a result that produced no images', async () => {
+    const { sending, second, conversationId, wire } = await runToolRound(
+      { id: 't1', name: 'read_image', arguments: '{}' },
+      { content: 'Nothing to show', isError: false },
+    )
+
+    const inTranscript = toolMessageOf(storeMessages(conversationId))!
+    const onWire = toolMessageOf(wire.messages)!
+    expect('attachments' in inTranscript).toBe(false)
+    expect('attachments' in onWire).toBe(false)
+
+    second.push({ type: 'done', requestId: 'r2' })
+    await sending
   })
 })

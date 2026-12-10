@@ -408,6 +408,39 @@ export function attachmentUrl(id: string): string {
   return apiUrl(`/api/attachments/${encodeURIComponent(id)}`)
 }
 
+/** Fetch an attachment's bytes back from the host — how add_image turns an
+ *  image a tool attached earlier into picture data for a slide. Same header
+ *  set as uploadAttachment: a plain GET carries no JSON content type. */
+export async function getAttachmentBytes(id: string): Promise<{
+  buffer: ArrayBuffer
+  mimeType: string
+}> {
+  let res: Response
+  try {
+    res = await fetch(attachmentUrl(id), {
+      headers: {
+        ...baseHeaders(),
+        ...(getAuthToken() ? { Authorization: `Bearer ${getAuthToken()}` } : {}),
+      },
+    })
+  } catch (e) {
+    const err: ApiError = {
+      code: 'network',
+      message: (e as Error).message ?? 'network error',
+      retryable: true,
+    }
+    throw err
+  }
+  if (!res.ok) {
+    const apiErr = await parseError(res)
+    throw apiErr
+  }
+  return {
+    buffer: await res.arrayBuffer(),
+    mimeType: res.headers.get('content-type') ?? 'application/octet-stream',
+  }
+}
+
 export class ClientError extends Error {
   code: string
   retryable?: boolean

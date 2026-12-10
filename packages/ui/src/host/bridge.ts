@@ -18,6 +18,7 @@
 // shell would mean two shells to edit for one label change.
 
 import type {
+  AttachmentRef,
   DetectedHost,
   Edit,
   EditMode,
@@ -30,6 +31,9 @@ import type { HostAdapter } from './adapter'
 export interface ToolOutcome {
   content: string
   isError: boolean
+  /** Images the tool produced, already stored host-side. Carried onto the
+   *  tool message so the host can put them in the model's context. */
+  attachments?: AttachmentRef[]
 }
 
 export interface ToolExecContext {

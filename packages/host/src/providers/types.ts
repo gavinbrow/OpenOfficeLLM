@@ -12,6 +12,10 @@ export interface ProviderAdapter {
   readonly name: string
   readonly kind: ProviderKind
   readonly capabilities: ProviderCapabilities
+  /** Per-model override of `capabilities.vision`. `model` is the full
+   *  `<providerId>/<modelId>` string. Absent on adapters whose models all
+   *  share the adapter-level answer. */
+  supportsVision?(model: string): Promise<boolean>
   isReachable(): Promise<boolean>
   isConfigured(): boolean
   listModels(): Promise<ModelInfo[]>

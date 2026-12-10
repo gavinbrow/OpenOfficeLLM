@@ -935,10 +935,17 @@ export interface PowerPointState {
   pageSize: { width: number; height: number }
   /** Reorder calls, in the order they were applied. */
   moves: Array<{ id: string; to: number }>
+  /** Every slide or shape render asked of getImageAsBase64, by slide index. */
+  imageRenders: Array<{ slide: number; shape?: number; width?: number }>
   nextId: number
   nextSlideId: number
   addSlideCalls: number
 }
+
+/** A 1×1 PNG as bare base64 — real image bytes, so a test that decodes what
+ *  "getImageAsBase64" returned is decoding something valid. */
+export const TINY_PNG_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
 
 /** Compare dotted requirement versions. 1.10 > 1.8 > 1.4. */
 function versionAtLeast(version: string, minimum: string): boolean {
@@ -986,6 +993,7 @@ export function installPowerPointMock(
     tableStyles: [],
     pageSize: { width: 960, height: 540 },
     moves: [],
+    imageRenders: [],
     nextId: 1,
     nextSlideId: 1,
     addSlideCalls: 0,
@@ -1215,12 +1223,14 @@ export function installPowerPointMock(
     }
 
     function nullTextFrame() {
+      // What `getTextFrameOrNullObject` hands back for a shape with no text
+      // frame: a real object, not a throw like the plain `textFrame` getter
+      // below. The scan queues a text load against it and only reads
+      // `isNullObject` after the sync.
       return {
         load: () => undefined,
         isNullObject: true,
-        get textRange() {
-          throw new Error('InvalidArgument: the shape has no text frame')
-        },
+        textRange: { load: () => undefined, isNullObject: true, text: '' },
       }
     }
 
@@ -1374,6 +1384,17 @@ export function installPowerPointMock(
             throw new Error('InvalidArgument: the shape is not a table')
           }
           return tableProxy(shape)
+        },
+        // Like every other version-gated API here, always present: it is the
+        // adapter's requirement check that refuses to call it on an old build.
+        getImageAsBase64: (options?: { width?: number; height?: number }) => {
+          const owner = state.slides.find((candidate) => candidate.shapes.includes(shape))
+          state.imageRenders.push({
+            slide: owner ? slideIndex(owner) : -1,
+            shape: owner ? owner.shapes.indexOf(shape) : -1,
+            width: options?.width,
+          })
+          return { value: TINY_PNG_BASE64 }
         },
         fill: {
           load: () => undefined,
@@ -1543,6 +1564,10 @@ export function installPowerPointMock(
             state.slides.splice(to, 0, slideRef)
             state.moves.push({ id: slideRef.id, to })
           })
+        },
+        getImageAsBase64: (options?: { width?: number; height?: number }) => {
+          state.imageRenders.push({ slide: slideIndex(slideRef), width: options?.width })
+          return { value: TINY_PNG_BASE64 }
         },
         delete: () => {
           pending.push(() => {

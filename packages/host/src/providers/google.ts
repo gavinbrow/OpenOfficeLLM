@@ -221,7 +221,9 @@ function buildGeminiBody(req: ChatRequest): Record<string, unknown> {
     .map((m) => textOf(m.content))
     .concat(req.systemPrompt ? [req.systemPrompt] : [])
     .join('\n\n')
-  const contents = req.messages.filter((m) => m.role !== 'system').map(toGeminiContent)
+  const contents = mergeUserTurns(
+    req.messages.filter((m) => m.role !== 'system').map(toGeminiContent),
+  )
   const body: Record<string, unknown> = { contents }
   if (systemText) body.systemInstruction = { parts: [{ text: systemText }] }
   const genConfig: Record<string, unknown> = {}
@@ -305,6 +307,29 @@ function toGeminiContent(m: ChatMessage): Record<string, unknown> {
     }
   }
   return { role, parts }
+}
+
+/** Fold each run of adjacent user contents into one.
+ *
+ *  Gemini takes a function response as a user turn, so it and the user
+ *  message that carries the image the tool attached would be two user turns
+ *  in a row. Their parts are concatenated in order, which keeps every
+ *  function response ahead of the images it announced. */
+function mergeUserTurns(contents: Record<string, unknown>[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const c of contents) {
+    const prev = out[out.length - 1]
+    if (c.role === 'user' && prev?.role === 'user') {
+      out[out.length - 1] = { ...prev, parts: [...partsOf(prev), ...partsOf(c)] }
+    } else {
+      out.push(c)
+    }
+  }
+  return out
+}
+
+function partsOf(content: Record<string, unknown>): unknown[] {
+  return Array.isArray(content.parts) ? content.parts : []
 }
 
 function safeParseArgs(args: string): unknown {

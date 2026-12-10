@@ -65,6 +65,8 @@ const ANSWER_STYLE = [
   'the steps you plan to take, or describe your own response before giving it.',
   'The user sees only your final answer, so a preamble reads as noise.',
   'Use markdown for structure when it helps; keep prose tight.',
+  'The chat renders LaTeX: write math as $...$ inline or $$...$$ on its own',
+  'lines for display, and chemical formulas as \\ce{...} inside math delimiters.',
 ].join(' ')
 
 /** The two things about the Word tools that are not obvious from their own
@@ -94,6 +96,8 @@ const POWERPOINT_EDITING_NOTES = [
   'their own cells; edit table text through the table, not as a text frame.',
   'You can reorder slides with move_slide and change the deck-wide size with',
   'set_slide_size (inches, e.g. 13.333 × 7.5).',
+  'Pictures, charts and diagrams carry no text — read_slide lists them with shape',
+  'numbers, and read_image renders a slide or shape to an image you can look at.',
   'Some things have no Office API, so say so instead of improvising: speaker',
   'notes, animations, transitions, editing slide masters or layouts, and',
   'PowerPoint comments. Do not promise any of those.',
@@ -415,4 +419,144 @@ function renderAttachmentFileSection(fileName: string, text: string): string {
   const { text: truncated, truncated: didTruncate } = truncate(text)
   const header = `## Attached file: ${fileName}${didTruncate ? ' (truncated)' : ''}`
   return `${header}\n\`\`\`text\n${truncated}\n\`\`\``
+}
+
+/** The images one tool message of a run contributed, and the tool that
+ *  produced them. */
+interface ToolImages {
+  tool: string
+  files: string[]
+}
+
+/**
+ * Inline the images a tool result carries into what the model receives.
+ *
+ * No provider takes images on a tool message, so each is delivered the way
+ * the model can use it: a vision model gets a follow-up user message holding
+ * the images, while a non-vision model gets their OCR'd text appended to the
+ * tool result instead. Either way the tool result says what became of each
+ * image, so the model is never left looking for one that did not arrive.
+ *
+ * Parallel tool calls come back as a run of consecutive tool messages, and
+ * OpenAI-compatible endpoints require every one of them to answer the
+ * assistant's tool calls before a message of any other role may appear. So
+ * the images are collected across the whole run and the single user message
+ * that carries them is inserted after the run's last tool message, never
+ * between two of them.
+ *
+ * Only role === 'tool' messages that carry attachments are changed. Every
+ * other message passes through as the same object, in the same order.
+ */
+export async function inlineToolAttachments(
+  messages: ChatMessage[],
+  visionCapable: boolean,
+): Promise<ChatMessage[]> {
+  const out: ChatMessage[] = []
+  const imageBlocks: ContentBlock[] = []
+  const imageGroups: ToolImages[] = []
+
+  /** Close the current run of tool messages with the user message that
+   *  carries the images the run produced, if it produced any. */
+  const flushImages = () => {
+    if (imageBlocks.length === 0) return
+    // Images first, the label last — the same order the first user
+    // message's attachment blocks use.
+    out.push({
+      role: 'user',
+      content: [...imageBlocks, { type: 'text', text: describeToolImages(imageGroups) }],
+    })
+    imageBlocks.length = 0
+    imageGroups.length = 0
+  }
+
+  for (const msg of messages) {
+    // A non-tool message is where the current run of tool messages ends.
+    if (msg.role !== 'tool') flushImages()
+
+    if (msg.role !== 'tool' || !msg.attachments || msg.attachments.length === 0) {
+      out.push(msg)
+      continue
+    }
+
+    const notes: string[] = []
+    const files: string[] = []
+    for (const ref of msg.attachments) {
+      const meta = getMeta(ref.id)
+      const bytes = meta ? getBytes(ref.id) : null
+      if (!meta || !bytes) {
+        // The store is wiped on host startup, so this is the normal fate of
+        // an image from an earlier session. Telling the model beats dropping
+        // it: the transcript still shows the tool attached something.
+        notes.push(`\n\n[Attached image ${ref.fileName} is no longer available.]`)
+        continue
+      }
+
+      if (meta.kind === 'image') {
+        if (visionCapable) {
+          imageBlocks.push({
+            type: 'image',
+            mimeType: meta.mimeType,
+            data: bytes.buffer.toString('base64'),
+          })
+          files.push(ref.fileName)
+          notes.push(`\n\n[Attached image: ${ref.fileName} — shown in an image message below.]`)
+        } else {
+          notes.push(
+            `\n\n[Text read from attached image ${ref.fileName}]\n${await ocrText(bytes.buffer, ref.id, meta.mimeType)}`,
+          )
+        }
+      } else if (meta.text) {
+        notes.push(`\n\n${meta.text}`)
+      }
+    }
+
+    out.push({ ...msg, content: `${textOf(msg.content)}${notes.join('')}` })
+    if (files.length > 0) imageGroups.push({ tool: msg.toolName ?? 'tool', files })
+  }
+  // A run that reaches the end of the history — the shape of every round
+  // after a tool call — has no following message to flush it.
+  flushImages()
+  return out
+}
+
+/** The label on the message that carries a tool run's images: which tool
+ *  produced which file, in the order the images appear. */
+function describeToolImages(groups: ToolImages[]): string {
+  if (groups.length === 1) {
+    const { tool, files } = groups[0]
+    const noun = files.length === 1 ? 'Image' : 'Images'
+    return `[${noun} attached by tool ${tool}: ${files.join(', ')}]`
+  }
+  const byTool = groups.map((g) => `${g.tool} (${g.files.join(', ')})`).join(', ')
+  return `[Images attached by tools ${byTool}]`
+}
+
+/** OCR text per attachment id. Every round re-sends the whole chat, and a
+ *  tool image stays in it from the round that produced it on, so without this
+ *  the same image would go back through OCR — seconds of work — on every later
+ *  round. Only successful extractions are kept: an empty string is an answer
+ *  (the image has no text), while a failure says nothing about the image and
+ *  has to be tried again. */
+const ocrTextCache = new Map<string, string>()
+
+/** Forget every cached OCR text, so a later round reads its images again. */
+export function clearOcrCache(): void {
+  ocrTextCache.clear()
+}
+
+/** OCR one image for a model that cannot see it. A failure becomes a line of
+ *  the same shape as the text would have been, so the tool result reads the
+ *  same either way. */
+async function ocrText(buffer: Buffer, id: string, mimeType: string): Promise<string> {
+  let text = ocrTextCache.get(id)
+  if (text === undefined) {
+    try {
+      text = await extractTextOcr(buffer, mimeType)
+      ocrTextCache.set(id, text)
+    } catch (e) {
+      logger.warn({ msg: 'ocr failed', id, error: String((e as Error).message ?? e) })
+      return '(OCR failed on this image.)'
+    }
+  }
+  return text.trim() ? text : '(OCR found no text in this image.)'
 }

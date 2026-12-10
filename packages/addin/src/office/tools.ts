@@ -24,7 +24,12 @@ import type {
   TextTarget,
   ToolDefinition,
 } from '@openofficellm/shared'
-import type { ToolExecContext, ToolOutcome } from '@openofficellm/ui'
+import {
+  getAttachmentBytes,
+  uploadAttachment,
+  type ToolExecContext,
+  type ToolOutcome,
+} from '@openofficellm/ui'
 import {
   FORMATTING_KEYS,
   normalizeFormatting,
@@ -533,6 +538,26 @@ const READ_TOOLS_POWERPOINT: ToolDefinition[] = [
     parameters: { type: 'object', properties: {}, required: [] },
   },
   {
+    name: 'read_image',
+    description:
+      'Render a slide, or one shape on it, to a PNG image and attach it so you can see it. Use it to look at pictures, charts, diagrams, colours and layout, which read_slide cannot show (it returns text only). Defaults to the slide the user is viewing.',
+    parameters: {
+      type: 'object',
+      properties: {
+        slide: {
+          type: 'number',
+          description: 'Zero-based slide number. Omit for the slide the user is viewing.',
+        },
+        shape: {
+          type: 'number',
+          description:
+            'Zero-based shape number on that slide, as read_slide prints it. Needs "slide".',
+        },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'search_document',
     description:
       'Find text anywhere in the deck. Returns locations such as "slide 3, shape 2", and table cells as "slide 3, shape 2 (cell 1,2)".',
@@ -713,17 +738,26 @@ const WRITE_TOOLS_POWERPOINT: ToolDefinition[] = [
   {
     name: 'add_image',
     description:
-      'Add a picture to a slide from base64 image data. Office.js has no native add-picture API, so this creates a picture-filled rectangle; cropping and compression are not available.',
+      'Add a picture to a slide. The picture comes either from base64 image data or from an image a tool attached earlier (a rendered slide, a generated chart or molecule), by its attachment id. Office.js has no native add-picture API, so this creates a picture-filled rectangle; cropping and compression are not available.',
     parameters: {
       type: 'object',
       properties: {
         slide: SLIDE_TARGET_PARAMS.slide,
-        data: { type: 'string', description: 'Base64 image bytes, without a data: prefix.' },
+        data: {
+          type: 'string',
+          description:
+            'Base64 image bytes, without a data: prefix. Leave out when using attachmentId.',
+        },
+        attachmentId: {
+          type: 'string',
+          description:
+            "Id of an image attached by an earlier tool result (read_image, or an MCP chart/molecule tool). The id appears in that result's attached-image note. Use instead of data.",
+        },
         mimeType: { type: 'string', description: 'Image MIME type. Defaults to image/png.' },
         altText: { type: 'string', description: 'Accessibility description for the picture.' },
         ...GEOMETRY_PARAMS,
       },
-      required: ['slide', 'data'],
+      required: ['slide'],
     },
   },
   {
@@ -845,12 +879,15 @@ export function toolCatalog(host: DetectedHost, allowWrites: boolean): ToolDefin
   if (host === 'powerpoint') {
     // Old Office builds get a reduced pack rather than tools that fail when
     // called. The requirement for each tool lives beside the adapter that
-    // enforces it, so the catalog and the guards cannot drift apart.
-    const write = WRITE_TOOLS_POWERPOINT.filter((tool) => {
+    // enforces it, so the catalog and the guards cannot drift apart. Reads are
+    // filtered too: read_image cannot render on a build that lacks the API.
+    const supported = (tool: ToolDefinition) => {
       const needs = POWERPOINT_TOOL_REQUIREMENTS[tool.name]
       return !needs || supportsPowerPointApi(needs)
-    })
-    return allowWrites ? [...READ_TOOLS_POWERPOINT, ...write] : [...READ_TOOLS_POWERPOINT]
+    }
+    const read = READ_TOOLS_POWERPOINT.filter(supported)
+    const write = WRITE_TOOLS_POWERPOINT.filter(supported)
+    return allowWrites ? [...read, ...write] : [...read]
   }
   const read = host === 'word' ? READ_TOOLS_WORD : READ_TOOLS_EXCEL
   const write = host === 'word' ? WRITE_TOOLS_WORD : WRITE_TOOLS_EXCEL
@@ -1128,6 +1165,38 @@ function describeSlideTarget(target: SlideTextTarget): string {
   }
 }
 
+/** Where a read_image render points. No slide number is the slide the user is
+ *  on, not the selection, so it gets its own wording. */
+function describeImageTarget(target: { slide?: number; shape?: number }): string {
+  if (target.shape !== undefined) return `shape ${target.shape} on slide ${target.slide}`
+  return target.slide === undefined ? 'the current slide' : `slide ${target.slide}`
+}
+
+/** The file name a rendered image is uploaded under, so the attachment chip
+ *  says what the image is. */
+function imageFileName(target: { slide?: number; shape?: number }): string {
+  if (target.shape !== undefined) return `slide-${target.slide}-shape-${target.shape}.png`
+  return `slide-${target.slide ?? 'current'}.png`
+}
+
+/** Decode bare base64 (no `data:` prefix) into the bytes it stands for. */
+function base64Bytes(base64: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(base64)
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0))
+}
+
+/** Encode bytes as bare base64 (no `data:` prefix). Built a chunk at a time:
+ *  spreading a whole image into String.fromCharCode overflows the call stack. */
+function base64FromBytes(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer)
+  const CHUNK = 0x8000
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK))
+  }
+  return btoa(binary)
+}
+
 function geometryArgs(
   args: Record<string, unknown>,
 ): ShapeGeometry | undefined | { error: string } {
@@ -1261,6 +1330,52 @@ export async function executeDocumentTool(
         return {
           content: c.text ? `${outline}${c.text}` : 'The presentation is empty.',
           isError: false,
+        }
+      }
+      case 'read_image': {
+        if (adapter.host !== 'powerpoint' || !adapter.renderImage) {
+          return { content: 'read_image is only available in PowerPoint.', isError: true }
+        }
+        let target: { slide?: number; shape?: number } = {}
+        if (given(args.slide)) {
+          const slide = slideNumberArg(args)
+          if ('error' in slide) return { content: slide.error, isError: true }
+          if (given(args.shape)) {
+            const shape = shapeNumberArg(args)
+            if ('error' in shape) return { content: shape.error, isError: true }
+            target = { slide: slide.value, shape: shape.value }
+          } else {
+            target = { slide: slide.value }
+          }
+        } else if (given(args.shape)) {
+          return {
+            content: 'A shape number needs its slide: pass "slide" as well as "shape".',
+            isError: true,
+          }
+        }
+        // Caught here rather than by the dispatcher: the adapter's refusals are
+        // worded for the model already and need no "tool failed" prefix.
+        try {
+          const image = await adapter.renderImage(target)
+          const file = new File([base64Bytes(image.data)], imageFileName(target), {
+            type: image.mimeType,
+          })
+          const up = await uploadAttachment(file)
+          return {
+            content: `Attached image ${up.fileName} (id: ${up.id}): a PNG render of ${describeImageTarget(target)}. Look at the image to answer questions about visual content.`,
+            isError: false,
+            attachments: [
+              {
+                id: up.id,
+                fileName: up.fileName,
+                kind: 'image',
+                mimeType: up.mimeType,
+                tokenEstimate: 0,
+              },
+            ],
+          }
+        } catch (e) {
+          return { content: (e as Error).message ?? String(e), isError: true }
         }
       }
 
@@ -1787,10 +1902,31 @@ export async function executeDocumentTool(
       case 'add_image': {
         const slide = slideNumberArg(args)
         if ('error' in slide) return { content: slide.error, isError: true }
-        const data = typeof args.data === 'string' ? args.data.trim() : ''
+        // An attached image is used in preference to inline data, and its own
+        // type replaces mimeType: the host knows what the stored bytes are.
+        const attachmentId = typeof args.attachmentId === 'string' ? args.attachmentId.trim() : ''
+        let data = typeof args.data === 'string' ? args.data.trim() : ''
+        let mimeType = typeof args.mimeType === 'string' ? args.mimeType : undefined
+        if (attachmentId) {
+          try {
+            const image = await getAttachmentBytes(attachmentId)
+            data = base64FromBytes(image.buffer)
+            mimeType = image.mimeType
+          } catch {
+            // The host wipes its attachment store on startup, so an id from an
+            // earlier session is simply gone. Any other failure reads the same
+            // to the model: fetch it again or make a new one.
+            return {
+              content:
+                'The attached image is no longer available (the host may have restarted). Capture or generate it again.',
+              isError: true,
+            }
+          }
+        }
         if (!data) {
           return {
-            content: 'add_image requires "data" as base64 image bytes (no data: prefix).',
+            content:
+              'add_image requires "data" as base64 image bytes (no data: prefix) or an "attachmentId" from an earlier tool result.',
             isError: true,
           }
         }
@@ -1802,7 +1938,7 @@ export async function executeDocumentTool(
             kind: 'addImage',
             slide: slide.value,
             data,
-            mimeType: typeof args.mimeType === 'string' ? args.mimeType : undefined,
+            mimeType,
             geometry,
             altText: typeof args.altText === 'string' ? args.altText : undefined,
           },

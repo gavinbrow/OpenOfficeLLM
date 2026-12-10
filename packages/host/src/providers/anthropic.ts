@@ -249,7 +249,7 @@ function buildAnthropicBody(req: ChatRequest, model: string): Record<string, unk
     .join('\n\n')
   const body: Record<string, unknown> = {
     model,
-    messages: nonSystem.map(toAnthropicMessage),
+    messages: mergeUserTurns(nonSystem.map(toAnthropicMessage)),
     max_tokens: req.maxTokens ?? 4096,
     stream: true,
   }
@@ -308,6 +308,36 @@ function toAnthropicMessage(m: ChatMessage): Record<string, unknown> {
     }
   }
   return { role: m.role, content: toAnthropicContent(m.content) }
+}
+
+/** Fold each run of adjacent user messages into one turn.
+ *
+ *  A tool result travels as a user turn, so it and the user message that
+ *  carries the image the tool attached would reach the API as two user turns
+ *  in a row, where user and assistant are expected to alternate. Their blocks
+ *  are concatenated in order, which keeps every tool result ahead of the
+ *  images it announced. */
+function mergeUserTurns(messages: Record<string, unknown>[]): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const m of messages) {
+    const prev = out[out.length - 1]
+    if (m.role === 'user' && prev?.role === 'user') {
+      out[out.length - 1] = {
+        ...prev,
+        content: [...blocksOf(prev.content), ...blocksOf(m.content)],
+      }
+    } else {
+      out.push(m)
+    }
+  }
+  return out
+}
+
+/** Message content as a block array. A plain string becomes one text block,
+ *  and an empty one becomes none: the API rejects an empty text block. */
+function blocksOf(content: unknown): unknown[] {
+  if (Array.isArray(content)) return content
+  return content ? [{ type: 'text', text: content }] : []
 }
 
 /** Translate the provider-neutral `string | ContentBlock[]` content union to

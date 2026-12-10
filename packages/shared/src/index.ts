@@ -32,6 +32,10 @@ export interface ChatMessage {
   /** Only on role === 'tool' messages. Ollama keys tool results by tool name
    *  rather than by call id, so both have to survive the round trip. */
   toolName?: string
+  /** Images produced by a tool call, carried on role === 'tool' messages. The
+   *  pane sends only the refs; the host inlines them for the model (vision)
+   *  or OCRs them (non-vision). */
+  attachments?: AttachmentRef[]
   /** Optional per-message id, stable across streaming so the UI can update
    *  a partial assistant message in place. */
   id?: string
@@ -691,6 +695,8 @@ export interface McpCallResponse {
   /** Text rendering of the tool result, ready to hand back to the model. */
   content: string
   isError: boolean
+  /** Image content returned by an MCP tool, stored host-side. */
+  attachments?: AttachmentRef[]
 }
 
 // ─── Settings ────────────────────────────────────────────────────────────

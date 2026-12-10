@@ -41,6 +41,7 @@ import {
   estimateTokens,
   type ApplyResult,
   type HostAdapter,
+  type RenderedImage,
   type SearchHit,
   type SnapshotPayload,
 } from '@openofficellm/ui'
@@ -84,6 +85,11 @@ const MAX_SLIDE_INCHES = 56
 /** A deck larger than this is not worth snapshotting. */
 const MAX_SNAPSHOT_SHAPES = 2_000
 
+/** Width, in pixels, of every slide and shape render: large enough for the
+ *  model to read a chart's labels, and fixed so a big slide does not become a
+ *  multi-megabyte upload. */
+const MAX_RENDER_WIDTH = 1280
+
 /** Shape types that expose a TextFrame on builds that predate
  *  `getTextFrameOrNullObject` (1.10). Images, lines and charts do not. */
 const TEXT_SHAPE_TYPES = new Set([
@@ -103,18 +109,22 @@ export const REQUIREMENTS = {
   selection: '1.5',
   tables: '1.8',
   fonts: '1.8',
+  slideImage: '1.8',
   tableCells: '1.9',
   background: '1.10',
   altText: '1.10',
   hyperlinks: '1.10',
   duplicate: '1.10',
   level: '1.10',
+  shapeImage: '1.10',
   move: '1.8',
   pageSetup: '1.10',
 } as const
 
-/** Which write tool needs which requirement, for the tool catalog. */
+/** Which tool needs which requirement, for the tool catalog. A read this build
+ *  cannot perform is withheld the same way a write is. */
 export const POWERPOINT_TOOL_REQUIREMENTS: Record<string, string> = {
+  read_image: REQUIREMENTS.slideImage,
   set_shape_text: REQUIREMENTS.text,
   set_table_cell_text: REQUIREMENTS.tables,
   add_slide: REQUIREMENTS.shapes,
@@ -371,6 +381,21 @@ function slideTitle(slide: ScannedSlide): string {
   return '(untitled)'
 }
 
+/** Shape types that carry no text but are worth a look, and what a read calls
+ *  them. `read_slide` prints them by number so the model knows they exist and
+ *  can point `read_image` at them. */
+const VISUAL_SHAPE_LABELS: Record<string, string> = {
+  Image: 'picture',
+  Chart: 'chart',
+  Diagram: 'diagram',
+  SmartArt: 'SmartArt graphic',
+  Graphic: 'graphic',
+  Media: 'media',
+  Model3D: '3D model',
+  Group: 'group',
+  Ink: 'ink drawing',
+}
+
 /** Render a scanned slide as the numbered text the model reads. */
 function renderSlide(slide: ScannedSlide): string {
   const lines = [`Slide ${slide.index}: ${slideTitle(slide)}`]
@@ -390,7 +415,11 @@ function renderSlide(slide: ScannedSlide): string {
       continue
     }
     const text = (shape.text ?? '').replace(/\r\n?/g, '\n').replace(/\s+$/, '')
-    if (!text.trim()) continue
+    if (!text.trim()) {
+      const label = VISUAL_SHAPE_LABELS[shape.type]
+      if (label) lines.push(`  [shape ${shape.index}] ${shape.name || label} (${label})`)
+      continue
+    }
     lines.push(`  [shape ${shape.index}] ${shape.name || shape.type}:`)
     for (const line of text.split('\n')) lines.push(`    ${line}`)
   }
@@ -1199,6 +1228,52 @@ export class PowerPointAdapter implements HostAdapter {
       )
       await context.sync()
       return reportRange(shape.range, `slide ${slideIndex}, shape ${shape.index}`)
+    })
+  }
+
+  /**
+   * Render a slide, or one shape on it, to a PNG image.
+   *
+   * `Slide.getImageAsBase64` arrived in PowerPointApi 1.8 and the shape
+   * equivalent in 1.10, so each is checked before it is called: an older build
+   * gets the same clear refusal as every other gated operation, not a raw
+   * `InvalidArgument`. With no slide number the render is of the slide the
+   * user is on, which is what "look at this slide" means.
+   *
+   * Throws on failure rather than returning a message; the caller turns a
+   * throw into an error result.
+   */
+  async renderImage(target: { slide?: number; shape?: number }): Promise<RenderedImage> {
+    return PowerPoint.run(async (context) => {
+      const slides = context.presentation.slides
+      slides.load('items/id')
+      await context.sync()
+      const all = slides.items
+      if (all.length === 0) throw new Error('The presentation has no slides.')
+
+      let slide: PowerPoint.Slide
+      if (target.slide !== undefined) {
+        const found = slideAt(all, target.slide, 'Rendering')
+        if (isError(found)) throw new Error(found.error)
+        slide = found
+      } else {
+        slide = all[await currentSlideIndex(context, all)]
+      }
+
+      let result: OfficeExtension.ClientResult<string>
+      if (target.shape !== undefined) {
+        const guard = requireSet(REQUIREMENTS.shapeImage, 'Rendering a shape')
+        if (guard) throw new Error(guard)
+        const shape = await shapeAt(context, slide, target.shape, 'Rendering')
+        if (isError(shape)) throw new Error(shape.error)
+        result = shape.getImageAsBase64({ width: MAX_RENDER_WIDTH })
+      } else {
+        const guard = requireSet(REQUIREMENTS.slideImage, 'Rendering a slide')
+        if (guard) throw new Error(guard)
+        result = slide.getImageAsBase64({ width: MAX_RENDER_WIDTH })
+      }
+      await context.sync()
+      return { data: result.value, mimeType: 'image/png' }
     })
   }
 }
